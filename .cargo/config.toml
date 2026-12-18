@@ -1,0 +1,4 @@
+# Recent Rust versions reject undefined wasm imports by default, while the
+# contract receives the chain functions (db_read, query_chain, ...) as imports.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--allow-undefined"]

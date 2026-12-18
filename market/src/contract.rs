@@ -1,0 +1,697 @@
+#[cfg(not(feature = "library"))]
+use cosmwasm_std::entry_point;
+use cosmwasm_schema::cw_serde;
+use cosmwasm_std::{
+    from_json, instantiate2_address, to_json_binary, Addr, BankMsg, Binary, Coin, CosmosMsg, Deps,
+    DepsMut, Env, MessageInfo, Order, Reply, Response, StdError, StdResult, SubMsg, Uint128,
+    Uint256, WasmMsg,
+};
+use cw_storage_plus::Bound;
+use gnk_slot_vault::{ExecuteMsg as VaultExecute, InstantiateMsg as VaultInit, Payout};
+
+use crate::error::ContractError;
+use crate::gonka;
+use crate::msg::{
+    ExecuteMsg, InstantiateMsg, PositionResponse, QueryMsg, QuoteResponse, SlotResponse,
+};
+use crate::pricing::{self, TOTAL_SHARES};
+use crate::state::{
+    Config, Position, Slot, CONFIG, HOLDER_SLOTS, MINER_SLOTS, NEXT_ID, POSITIONS, SLOTS,
+};
+
+/// Hard cap on the market fee rate: 3%.
+pub const MAX_FEE_BPS: u16 = 300;
+/// Hard cap on the delivery reward: 1%.
+pub const MAX_KEEPER_BPS: u16 = 100;
+/// The network lets a recipient be assigned at most 40 epochs ahead.
+pub const MAX_EPOCHS_PER_CALL: usize = 40;
+/// Smallest purchase: 0.1% of the slot (less only when it is the whole unsold remainder).
+/// A slot can therefore never hold more than ~1000 buyers, so distribution cannot be
+/// flooded with thousands of dust positions.
+pub const MIN_BUY_SHARES: u32 = 1_000;
+/// Reply to a failed delivery to a single recipient in Distribute.
+const DELIVERY_REPLY: u64 = 1;
+const SCALE: u128 = 1_000_000_000_000_000_000;
+const DEFAULT_LIMIT: u32 = 30;
+const MAX_LIMIT: u32 = 100;
+
+type Res = Result<Response, ContractError>;
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn instantiate(deps: DepsMut, env: Env, _info: MessageInfo, msg: InstantiateMsg) -> Res {
+    if msg.denom.is_empty() {
+        return Err(ContractError::InvalidConfig("denom is empty".into()));
+    }
+    if msg.vesting_epochs == 0 || msg.vesting_epochs > 100_000 {
+        return Err(ContractError::InvalidConfig("vesting_epochs out of range".into()));
+    }
+    if msg.keeper_bps > MAX_KEEPER_BPS {
+        return Err(ContractError::InvalidConfig("keeper_bps above 100".into()));
+    }
+    if msg.fee_bps > MAX_FEE_BPS {
+        return Err(ContractError::InvalidConfig("fee_bps above 300".into()));
+    }
+    // A fee sent to the market itself would be stuck in it forever.
+    let fee_address = deps.api.addr_validate(&msg.fee_address)?;
+    if fee_address == env.contract.address {
+        return Err(ContractError::InvalidConfig("fee_address is the market itself".into()));
+    }
+    // Make sure the vault code exists.
+    deps.querier.query_wasm_code_info(msg.vault_code_id)?;
+    CONFIG.save(
+        deps.storage,
+        &Config {
+            denom: msg.denom,
+            vault_code_id: msg.vault_code_id,
+            vesting_epochs: msg.vesting_epochs,
+            keeper_bps: msg.keeper_bps,
+            keeper_cap: msg.keeper_cap,
+            min_payout: msg.min_payout,
+            fee_address,
+            fee_bps: msg.fee_bps,
+            fee_min: msg.fee_min,
+        },
+    )?;
+    NEXT_ID.save(deps.storage, &1)?;
+    Ok(Response::new().add_attribute("action", "init"))
+}
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> Res {
+    match msg {
+        ExecuteMsg::CreateSlots { epochs, rate_ppm } => create_slots(deps, env, info, epochs, rate_ppm),
+        ExecuteMsg::Activate { slot_id } => activate(deps, info, slot_id),
+        ExecuteMsg::SetRate { slot_id, rate_ppm } => set_rate(deps, info, slot_id, rate_ppm),
+        ExecuteMsg::SetForSale { slot_id, for_sale } => set_for_sale(deps, info, slot_id, for_sale),
+        ExecuteMsg::Buy { slot_id, shares, max_price, recipient } => {
+            buy(deps, env, info, slot_id, shares, max_price, recipient)
+        }
+        ExecuteMsg::SetDelivery { slot_id, recipient, auto } => {
+            set_delivery(deps, env, info, slot_id, recipient, auto)
+        }
+        ExecuteMsg::Claim { slot_id } => claim(deps, info, slot_id),
+        ExecuteMsg::WithdrawUnsold { slot_id } => withdraw_unsold(deps, info, slot_id),
+        ExecuteMsg::Distribute { slot_id, start_after, limit } => {
+            distribute(deps, info, slot_id, start_after, limit)
+        }
+    }
+}
+
+// ───────────────────────── unlock accounting ─────────────────────────
+
+/// Reconciles the slot's books with the chain. A vault receives coins in two ways: vesting
+/// (`locked`, still locked) and balance (already unlocked).
+///
+/// Sold shares give a right only to the vesting that was in the vault at the moment of
+/// sale (`tracked`). Anything that arrives later, while the slot has buyers, is booked
+/// separately (`extra`) and belongs to the miner: otherwise a slot could be opened on
+/// "dust", bought out for next to nothing, and collect the real reward once it arrives.
+/// While no shares are sold, incoming amounts top up the volume on sale.
+///
+/// Unlocks are attributed to `tracked` first, so late arrivals can never delay
+/// payouts to buyers — only speed them up.
+fn sync(deps: Deps, cfg: &Config, slot: &mut Slot) -> StdResult<()> {
+    let balance = deps.querier.query_balance(&slot.vault, &cfg.denom)?.amount;
+    let fresh = balance.saturating_sub(slot.undistributed);
+    let locked = gonka::total_vesting(&deps.querier, &slot.vault, &cfg.denom)?;
+    let known = slot.tracked + slot.extra;
+    let now = locked + fresh;
+    if now > known {
+        let top_up = now - known;
+        if slot.sold_shares == 0 {
+            if slot.activated_epoch.is_some() {
+                // The term is computed only from the locked part of the top-up: sending plain
+                // coins to the vault must not increase the discount.
+                let vested = top_up.min(locked.saturating_sub(slot.tracked));
+                extend_term(deps, cfg, slot, vested)?;
+            }
+            slot.tracked += top_up;
+        } else {
+            slot.extra += top_up;
+        }
+    } else {
+        // The network reduced the vesting (for example, a penalty): the miner's part absorbs it first.
+        let gap = known - now;
+        let from_extra = gap.min(slot.extra);
+        slot.extra -= from_extra;
+        slot.tracked -= gap - from_extra;
+    }
+    if !fresh.is_zero() {
+        let own = fresh.min(slot.tracked);
+        let rest = fresh - own;
+        slot.tracked -= own;
+        slot.extra -= rest;
+        // `own` is split evenly across all 1,000,000 shares; `rest` goes entirely to the miner.
+        slot.acc += Uint256::from(own) * Uint256::from(SCALE) / Uint256::from(TOTAL_SHARES);
+        slot.miner_pending += rest;
+        slot.undistributed += fresh;
+    }
+    Ok(())
+}
+
+/// More vesting arrived in an open slot with no sales: the term until full unlock is the
+/// volume-weighted average, rounded down ("dust" cannot increase the discount).
+fn extend_term(deps: Deps, cfg: &Config, slot: &mut Slot, vested: Uint128) -> StdResult<()> {
+    if vested.is_zero() {
+        return Ok(());
+    }
+    let current = gonka::current_epoch(&deps.querier)?;
+    let left = slot.end_epoch.saturating_sub(current);
+    let term = Uint256::from(left) * Uint256::from(slot.tracked)
+        + Uint256::from(cfg.vesting_epochs) * Uint256::from(vested);
+    let term = term / (Uint256::from(slot.tracked) + Uint256::from(vested));
+    let term = Uint128::try_from(term).map(|t| t.u128() as u64).unwrap_or(cfg.vesting_epochs);
+    slot.end_epoch = current + term.min(cfg.vesting_epochs);
+    Ok(())
+}
+
+fn accrued(acc_now: Uint256, acc_then: Uint256, shares: u32) -> Uint128 {
+    let v = (acc_now - acc_then) * Uint256::from(shares) / Uint256::from(SCALE);
+    Uint128::try_from(v).unwrap_or(Uint128::MAX)
+}
+
+/// Unsold shares belong to the miner.
+fn settle_miner(slot: &mut Slot) {
+    slot.miner_pending += accrued(slot.acc, slot.miner_acc, TOTAL_SHARES - slot.sold_shares);
+    slot.miner_acc = slot.acc;
+}
+
+fn settle_position(slot: &Slot, pos: &mut Position) {
+    pos.pending += accrued(slot.acc, pos.acc, pos.shares);
+    pos.acc = slot.acc;
+}
+
+fn remaining_epochs(slot: &Slot, current_epoch: u64) -> u64 {
+    slot.end_epoch.saturating_sub(current_epoch).max(1)
+}
+
+/// Delivery address: not the market itself (coins would be stuck forever) and not the slot vault.
+fn delivery_address(deps: Deps, env: &Env, slot: &Slot, raw: &str) -> Result<Addr, ContractError> {
+    let addr = deps.api.addr_validate(raw)?;
+    if addr == env.contract.address || addr == slot.vault {
+        return Err(ContractError::BadRecipient);
+    }
+    Ok(addr)
+}
+
+fn vault_pay(slot: &Slot, denom: &str, payouts: Vec<Payout>) -> StdResult<CosmosMsg> {
+    Ok(WasmMsg::Execute {
+        contract_addr: slot.vault.to_string(),
+        msg: to_json_binary(&VaultExecute::Pay { denom: denom.to_string(), payouts })?,
+        funds: vec![],
+    }
+    .into())
+}
+
+fn check_rate(cfg: &Config, rate_ppm: u32) -> Result<(), ContractError> {
+    let max_ppm = pricing::max_rate_ppm(cfg.vesting_epochs);
+    if rate_ppm > max_ppm {
+        return Err(ContractError::RateTooHigh { rate_ppm, max_ppm });
+    }
+    Ok(())
+}
+
+fn vault_salt(deps: Deps, miner: &Addr, epoch: u64) -> StdResult<Vec<u8>> {
+    let mut salt = epoch.to_be_bytes().to_vec();
+    salt.extend_from_slice(deps.api.addr_canonicalize(miner.as_str())?.as_slice());
+    Ok(salt)
+}
+
+fn vault_address(deps: Deps, env: &Env, cfg: &Config, miner: &Addr, epoch: u64) -> StdResult<Addr> {
+    let checksum = deps.querier.query_wasm_code_info(cfg.vault_code_id)?.checksum;
+    let creator = deps.api.addr_canonicalize(env.contract.address.as_str())?;
+    let canonical = instantiate2_address(checksum.as_slice(), &creator, &vault_salt(deps, miner, epoch)?)
+        .map_err(|e| cosmwasm_std::StdError::generic_err(e.to_string()))?;
+    deps.api.addr_humanize(&canonical)
+}
+
+// ───────────────────────── miner ─────────────────────────
+
+fn create_slots(deps: DepsMut, env: Env, info: MessageInfo, epochs: Vec<u64>, rate_ppm: u32) -> Res {
+    let cfg = CONFIG.load(deps.storage)?;
+    check_rate(&cfg, rate_ppm)?;
+    if epochs.is_empty() || epochs.len() > MAX_EPOCHS_PER_CALL {
+        return Err(ContractError::BadEpochList);
+    }
+    let current = gonka::current_epoch(&deps.querier)?;
+    let mut next_id = NEXT_ID.load(deps.storage)?;
+    let mut msgs: Vec<CosmosMsg> = vec![];
+    for epoch in epochs {
+        if epoch <= current {
+            return Err(ContractError::EpochNotFuture { epoch });
+        }
+        if MINER_SLOTS.has(deps.storage, (&info.sender, epoch)) {
+            return Err(ContractError::SlotExists { epoch });
+        }
+        let vault = vault_address(deps.as_ref(), &env, &cfg, &info.sender, epoch)?;
+        msgs.push(
+            WasmMsg::Instantiate2 {
+                admin: None,
+                code_id: cfg.vault_code_id,
+                label: format!("gnk-slot-vault-{next_id}"),
+                msg: to_json_binary(&VaultInit {})?,
+                funds: vec![],
+                salt: Binary::from(vault_salt(deps.as_ref(), &info.sender, epoch)?),
+            }
+            .into(),
+        );
+        let slot = Slot {
+            id: next_id,
+            miner: info.sender.clone(),
+            epoch,
+            vault,
+            rate_ppm,
+            for_sale: true,
+            activated_epoch: None,
+            end_epoch: 0,
+            tracked: Uint128::zero(),
+            extra: Uint128::zero(),
+            sold_shares: 0,
+            holders: 0,
+            acc: Uint256::zero(),
+            undistributed: Uint128::zero(),
+            miner_acc: Uint256::zero(),
+            miner_pending: Uint128::zero(),
+            proceeds: Uint128::zero(),
+        };
+        SLOTS.save(deps.storage, next_id, &slot)?;
+        MINER_SLOTS.save(deps.storage, (&info.sender, epoch), &next_id)?;
+        next_id += 1;
+    }
+    NEXT_ID.save(deps.storage, &next_id)?;
+    Ok(Response::new().add_messages(msgs).add_attribute("action", "create_slots"))
+}
+
+fn activate(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
+    let cfg = CONFIG.load(deps.storage)?;
+    // Otherwise an outsider could drop "dust" into the vault, open the slot before the real
+    // reward arrives and deprive the miner of selling that reward through this slot.
+    let mut slot = load_own_slot(deps.as_ref(), &info, slot_id)?;
+    if slot.activated_epoch.is_some() {
+        return Err(ContractError::AlreadyActive);
+    }
+    // An epoch's reward appears only after the epoch ends: before that the vault
+    // can hold nothing but someone else's transfer.
+    let current = gonka::current_epoch(&deps.querier)?;
+    if current <= slot.epoch {
+        return Err(ContractError::EpochNotEnded { epoch: slot.epoch });
+    }
+    // The sale opens only when the reward is actually in the vault's vesting.
+    sync(deps.as_ref(), &cfg, &mut slot)?;
+    if slot.tracked.is_zero() {
+        return Err(ContractError::NothingLocked);
+    }
+    slot.activated_epoch = Some(current);
+    slot.end_epoch = current + cfg.vesting_epochs;
+    SLOTS.save(deps.storage, slot_id, &slot)?;
+    Ok(Response::new()
+        .add_attribute("action", "activate")
+        .add_attribute("slot_id", slot_id.to_string())
+        .add_attribute("locked", slot.tracked))
+}
+
+fn load_own_slot(deps: Deps, info: &MessageInfo, slot_id: u64) -> Result<Slot, ContractError> {
+    let slot = SLOTS.load(deps.storage, slot_id)?;
+    if slot.miner != info.sender {
+        return Err(ContractError::NotMiner);
+    }
+    Ok(slot)
+}
+
+fn set_rate(deps: DepsMut, info: MessageInfo, slot_id: u64, rate_ppm: u32) -> Res {
+    let cfg = CONFIG.load(deps.storage)?;
+    check_rate(&cfg, rate_ppm)?;
+    let mut slot = load_own_slot(deps.as_ref(), &info, slot_id)?;
+    // Sold shares are already paid for and do not depend on the rate: only the remainder is repriced.
+    slot.rate_ppm = rate_ppm;
+    SLOTS.save(deps.storage, slot_id, &slot)?;
+    Ok(Response::new().add_attribute("action", "set_rate"))
+}
+
+fn set_for_sale(deps: DepsMut, info: MessageInfo, slot_id: u64, for_sale: bool) -> Res {
+    let mut slot = load_own_slot(deps.as_ref(), &info, slot_id)?;
+    slot.for_sale = for_sale;
+    SLOTS.save(deps.storage, slot_id, &slot)?;
+    Ok(Response::new().add_attribute("action", "set_for_sale"))
+}
+
+fn withdraw_unsold(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
+    let cfg = CONFIG.load(deps.storage)?;
+    let mut slot = load_own_slot(deps.as_ref(), &info, slot_id)?;
+    sync(deps.as_ref(), &cfg, &mut slot)?;
+    settle_miner(&mut slot);
+    let amount = slot.miner_pending;
+    if amount.is_zero() {
+        return Err(ContractError::NothingToPay);
+    }
+    slot.miner_pending = Uint128::zero();
+    slot.undistributed -= amount;
+    SLOTS.save(deps.storage, slot_id, &slot)?;
+    let pay = vault_pay(&slot, &cfg.denom, vec![Payout { to: slot.miner.to_string(), amount }])?;
+    Ok(Response::new().add_message(pay).add_attribute("action", "withdraw_unsold").add_attribute("amount", amount))
+}
+
+// ───────────────────────── buyer ─────────────────────────
+
+fn buy(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    slot_id: u64,
+    shares: u32,
+    max_price: Uint128,
+    recipient: Option<String>,
+) -> Res {
+    let cfg = CONFIG.load(deps.storage)?;
+    let mut slot = SLOTS.load(deps.storage, slot_id)?;
+    if slot.activated_epoch.is_none() || !slot.for_sale {
+        return Err(ContractError::NotForSale);
+    }
+    // The unsold part already belongs to the miner, who withdraws its unlocks with
+    // WithdrawUnsold at no cost. Buying from oneself gives the miner nothing, but leaves a
+    // fake trade on chain and costs the market fee.
+    if info.sender == slot.miner {
+        return Err(ContractError::OwnSlot);
+    }
+    let free = TOTAL_SHARES - slot.sold_shares;
+    if shares == 0 || shares > free {
+        return Err(ContractError::NotEnoughShares);
+    }
+    if shares < MIN_BUY_SHARES && shares != free {
+        return Err(ContractError::PurchaseTooSmall { min_shares: MIN_BUY_SHARES });
+    }
+    // Unlocks that arrived before the purchase stay with the previous share owners.
+    sync(deps.as_ref(), &cfg, &mut slot)?;
+    settle_miner(&mut slot);
+
+    // Only vesting that is already in the vault and booked to the slot is sold.
+    let locked = slot.tracked;
+    if locked.is_zero() {
+        return Err(ContractError::NothingLocked);
+    }
+    let n = remaining_epochs(&slot, gonka::current_epoch(&deps.querier)?);
+    let price = pricing::price(locked, n, slot.rate_ppm, shares);
+
+    // The market fee is the same for every purchase, whatever interface it comes through:
+    // its size and recipient are set when the market is created and never change.
+    let fee_amount = pricing::fee(price, cfg.fee_bps, cfg.fee_min);
+    let total = price + fee_amount;
+    // Nominal of the purchased share at trade time: the trade history shows volume and return from it.
+    let nominal = locked.multiply_ratio(shares, TOTAL_SHARES);
+    // Buyer protection: if the miner raised the price in the meantime, the trade is rejected.
+    if total > max_price {
+        return Err(ContractError::PriceAboveMax { total, max_price });
+    }
+    let sent = match info.funds.as_slice() {
+        [c] if c.denom == cfg.denom => c.amount,
+        _ => return Err(ContractError::InsufficientFunds { need: total }),
+    };
+    if sent < total {
+        return Err(ContractError::InsufficientFunds { need: total });
+    }
+
+    let key = (slot_id, &info.sender);
+    let mut pos = match POSITIONS.may_load(deps.storage, key)? {
+        Some(mut p) => {
+            settle_position(&slot, &mut p);
+            p
+        }
+        None => {
+            slot.holders += 1;
+            HOLDER_SLOTS.save(deps.storage, (&info.sender, slot_id), &true)?;
+            Position {
+                shares: 0,
+                acc: slot.acc,
+                pending: Uint128::zero(),
+                recipient: info.sender.clone(),
+                auto: true,
+                paid: Uint128::zero(),
+                received: Uint128::zero(),
+            }
+        }
+    };
+    if let Some(r) = recipient {
+        pos.recipient = delivery_address(deps.as_ref(), &env, &slot, &r)?;
+    }
+    pos.shares += shares;
+    pos.paid += total;
+    slot.sold_shares += shares;
+    slot.proceeds += price;
+    POSITIONS.save(deps.storage, key, &pos)?;
+    SLOTS.save(deps.storage, slot_id, &slot)?;
+
+    let coin = |amount: Uint128| vec![Coin { denom: cfg.denom.clone(), amount }];
+    let mut msgs: Vec<CosmosMsg> =
+        vec![BankMsg::Send { to_address: slot.miner.to_string(), amount: coin(price) }.into()];
+    if !fee_amount.is_zero() {
+        msgs.push(BankMsg::Send { to_address: cfg.fee_address.to_string(), amount: coin(fee_amount) }.into());
+    }
+    if sent > total {
+        msgs.push(BankMsg::Send { to_address: info.sender.to_string(), amount: coin(sent - total) }.into());
+    }
+    Ok(Response::new()
+        .add_messages(msgs)
+        .add_attribute("action", "buy")
+        .add_attribute("slot_id", slot_id.to_string())
+        .add_attribute("shares", shares.to_string())
+        .add_attribute("price", price)
+        .add_attribute("fee", fee_amount)
+        // Everything the trade feed needs is in the event itself: the history can be rebuilt
+        // from the chain without this service and without querying past blocks.
+        .add_attribute("buyer", info.sender)
+        .add_attribute("miner", slot.miner)
+        .add_attribute("epoch", slot.epoch.to_string())
+        .add_attribute("nominal", nominal)
+        .add_attribute("remaining_epochs", n.to_string())
+        .add_attribute("rate_ppm", slot.rate_ppm.to_string()))
+}
+
+fn set_delivery(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    slot_id: u64,
+    recipient: Option<String>,
+    auto: Option<bool>,
+) -> Res {
+    let key = (slot_id, &info.sender);
+    let mut pos = POSITIONS.may_load(deps.storage, key)?.ok_or(ContractError::NoPosition)?;
+    if let Some(r) = recipient {
+        let slot = SLOTS.load(deps.storage, slot_id)?;
+        pos.recipient = delivery_address(deps.as_ref(), &env, &slot, &r)?;
+    }
+    if let Some(a) = auto {
+        pos.auto = a;
+    }
+    POSITIONS.save(deps.storage, key, &pos)?;
+    Ok(Response::new().add_attribute("action", "set_delivery"))
+}
+
+fn claim(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
+    let cfg = CONFIG.load(deps.storage)?;
+    let mut slot = SLOTS.load(deps.storage, slot_id)?;
+    let key = (slot_id, &info.sender);
+    let mut pos = POSITIONS.may_load(deps.storage, key)?.ok_or(ContractError::NoPosition)?;
+    sync(deps.as_ref(), &cfg, &mut slot)?;
+    settle_position(&slot, &mut pos);
+    let amount = pos.pending;
+    if amount.is_zero() {
+        return Err(ContractError::NothingToPay);
+    }
+    pos.pending = Uint128::zero();
+    pos.received += amount;
+    slot.undistributed -= amount;
+    POSITIONS.save(deps.storage, key, &pos)?;
+    SLOTS.save(deps.storage, slot_id, &slot)?;
+    let pay = vault_pay(&slot, &cfg.denom, vec![Payout { to: pos.recipient.to_string(), amount }])?;
+    Ok(Response::new().add_message(pay).add_attribute("action", "claim").add_attribute("amount", amount))
+}
+
+// ───────────────────────── distribution ─────────────────────────
+
+/// Open to anyone. Delivers accrued amounts to buyers who have not switched off
+/// automatic delivery. The caller receives `keeper_bps` of each delivered amount, but no
+/// more than `keeper_cap` per delivery. Amounts below `min_payout` are skipped, so
+/// frequent empty calls earn nothing and the reward does not depend on how often the
+/// function is called.
+///
+/// Each delivery is a separate submessage. If a transfer to a recipient is impossible
+/// (for example, the address is blocked for transfers on chain), only that delivery is
+/// rolled back: the coins stay with the buyer and everyone else is paid.
+fn distribute(
+    deps: DepsMut,
+    info: MessageInfo,
+    slot_id: u64,
+    start_after: Option<String>,
+    limit: Option<u32>,
+) -> Res {
+    let cfg = CONFIG.load(deps.storage)?;
+    let mut slot = SLOTS.load(deps.storage, slot_id)?;
+    sync(deps.as_ref(), &cfg, &mut slot)?;
+
+    let limit = limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT) as usize;
+    let start = start_after.map(|a| deps.api.addr_validate(&a)).transpose()?;
+    let page: Vec<(Addr, Position)> = POSITIONS
+        .prefix(slot_id)
+        .range(deps.storage, start.as_ref().map(Bound::exclusive), None, Order::Ascending)
+        .take(limit)
+        .collect::<StdResult<_>>()?;
+
+    let mut deliveries: Vec<SubMsg> = vec![];
+    let mut reward_total = Uint128::zero();
+    let mut delivered = Uint128::zero();
+    let last = page.last().map(|(a, _)| a.to_string());
+    let full_page = page.len() == limit;
+    for (holder, mut pos) in page {
+        if !pos.auto {
+            continue;
+        }
+        settle_position(&slot, &mut pos);
+        let amount = pos.pending;
+        if amount.is_zero() || amount < cfg.min_payout {
+            POSITIONS.save(deps.storage, (slot_id, &holder), &pos)?;
+            continue;
+        }
+        let reward = pricing::keeper_reward(amount, cfg.keeper_bps, cfg.keeper_cap);
+        pos.pending = Uint128::zero();
+        pos.received += amount - reward;
+        slot.undistributed -= amount;
+        reward_total += reward;
+        delivered += amount - reward;
+        let net = amount - reward;
+        let payouts = vec![
+            Payout { to: pos.recipient.to_string(), amount: net },
+            Payout { to: info.sender.to_string(), amount: reward },
+        ];
+        let failed = Delivery { slot_id, holder: holder.clone(), amount, net };
+        deliveries.push(
+            SubMsg::reply_on_error(vault_pay(&slot, &cfg.denom, payouts)?, DELIVERY_REPLY)
+                .with_payload(to_json_binary(&failed)?),
+        );
+        POSITIONS.save(deps.storage, (slot_id, &holder), &pos)?;
+    }
+    SLOTS.save(deps.storage, slot_id, &slot)?;
+
+    let mut res = Response::new()
+        .add_attribute("action", "distribute")
+        .add_attribute("slot_id", slot_id.to_string())
+        .add_attribute("delivered", delivered)
+        .add_attribute("keeper_reward", reward_total);
+    if full_page {
+        if let Some(l) = last {
+            res = res.add_attribute("next", l);
+        }
+    }
+    Ok(res.add_submessages(deliveries))
+}
+
+/// What to give back to the buyer if their delivery failed.
+#[cw_serde]
+struct Delivery {
+    slot_id: u64,
+    holder: Addr,
+    amount: Uint128,
+    net: Uint128,
+}
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn reply(deps: DepsMut, _env: Env, msg: Reply) -> Res {
+    if msg.id != DELIVERY_REPLY {
+        return Err(StdError::generic_err("unknown reply").into());
+    }
+    // The transfer failed and was rolled back entirely (including the caller's reward):
+    // the amount goes back to the buyer's accrued balance, to be collected with Claim.
+    // Automatic delivery is switched off for this position: otherwise every later Distribute
+    // would spend the caller's gas on a transfer known to fail. The buyer switches it back
+    // on with SetDelivery after setting a working address.
+    let d: Delivery = from_json(&msg.payload)?;
+    let mut slot = SLOTS.load(deps.storage, d.slot_id)?;
+    let key = (d.slot_id, &d.holder);
+    let mut pos = POSITIONS.load(deps.storage, key)?;
+    pos.pending += d.amount;
+    pos.received -= d.net;
+    pos.auto = false;
+    slot.undistributed += d.amount;
+    POSITIONS.save(deps.storage, key, &pos)?;
+    SLOTS.save(deps.storage, d.slot_id, &slot)?;
+    Ok(Response::new()
+        .add_attribute("action", "delivery_failed")
+        .add_attribute("slot_id", d.slot_id.to_string())
+        .add_attribute("holder", d.holder))
+}
+
+// ───────────────────────── queries ─────────────────────────
+
+#[cfg_attr(not(feature = "library"), entry_point)]
+pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
+    let cfg = CONFIG.load(deps.storage)?;
+    match msg {
+        QueryMsg::Config {} => to_json_binary(&cfg),
+        QueryMsg::Slot { slot_id } => {
+            let epoch = gonka::current_epoch(&deps.querier)?;
+            to_json_binary(&slot_view(deps, &cfg, SLOTS.load(deps.storage, slot_id)?, epoch)?)
+        }
+        QueryMsg::Slots { start_after, limit } => {
+            let epoch = gonka::current_epoch(&deps.querier)?;
+            let out = SLOTS
+                .range(deps.storage, start_after.map(Bound::exclusive), None, Order::Ascending)
+                .take(limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT) as usize)
+                .map(|r| slot_view(deps, &cfg, r?.1, epoch))
+                .collect::<StdResult<Vec<SlotResponse>>>()?;
+            to_json_binary(&out)
+        }
+        QueryMsg::Positions { holder, start_after, limit } => {
+            let holder = deps.api.addr_validate(&holder)?;
+            let ids: Vec<u64> = HOLDER_SLOTS
+                .prefix(&holder)
+                .keys(deps.storage, start_after.map(Bound::exclusive), None, Order::Ascending)
+                .take(limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT) as usize)
+                .collect::<StdResult<_>>()?;
+            let mut out = vec![];
+            for slot_id in ids {
+                let mut slot = SLOTS.load(deps.storage, slot_id)?;
+                let mut position = POSITIONS.load(deps.storage, (slot_id, &holder))?;
+                sync(deps, &cfg, &mut slot)?;
+                settle_position(&slot, &mut position);
+                let claimable = position.pending;
+                out.push(PositionResponse { slot_id, position, claimable });
+            }
+            to_json_binary(&out)
+        }
+        QueryMsg::Quote { slot_id, shares } => {
+            let mut slot = SLOTS.load(deps.storage, slot_id)?;
+            sync(deps, &cfg, &mut slot)?;
+            let locked = slot.tracked;
+            let remaining = remaining_epochs(&slot, gonka::current_epoch(&deps.querier)?);
+            let price = pricing::price(locked, remaining, slot.rate_ppm, shares);
+            let fee = pricing::fee(price, cfg.fee_bps, cfg.fee_min);
+            to_json_binary(&QuoteResponse { price, fee, total: price + fee, locked, remaining_epochs: remaining })
+        }
+        QueryMsg::VaultAddress { miner, epoch } => {
+            let miner = deps.api.addr_validate(&miner)?;
+            to_json_binary(&vault_address(deps, &env, &cfg, &miner, epoch)?.to_string())
+        }
+        QueryMsg::Routed { slot_id } => {
+            let slot = SLOTS.load(deps.storage, slot_id)?;
+            let to = gonka::claim_recipient(&deps.querier, &slot.miner, slot.epoch)?;
+            to_json_binary(&(to.as_deref() == Some(slot.vault.as_str())))
+        }
+    }
+}
+
+fn slot_view(deps: Deps, cfg: &Config, mut slot: Slot, current_epoch: u64) -> StdResult<SlotResponse> {
+    sync(deps, cfg, &mut slot)?;
+    settle_miner(&mut slot);
+    // The sellable base of the slot; vesting that arrived after the first sale is in `slot.extra`.
+    let locked = slot.tracked;
+    let remaining = if slot.activated_epoch.is_some() { remaining_epochs(&slot, current_epoch) } else { cfg.vesting_epochs };
+    Ok(SlotResponse {
+        current_epoch,
+        locked,
+        remaining_epochs: remaining,
+        undistributed: slot.undistributed,
+        miner_claimable: slot.miner_pending,
+        full_price: pricing::price(locked, remaining, slot.rate_ppm, TOTAL_SHARES),
+        slot,
+    })
+}
