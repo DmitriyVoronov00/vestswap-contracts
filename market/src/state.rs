@@ -36,6 +36,9 @@ pub struct Slot {
     pub activated_epoch: Option<u64>,
     /// Epoch by which the vesting will be fully unlocked (upper estimate).
     pub end_epoch: u64,
+    /// Epoch of the last sync while the slot was open with no sales: `tracked` was the
+    /// locked vesting at that epoch. Used to tell new vesting from the old one.
+    pub synced_epoch: u64,
     /// Locked vesting that the slot's shares give a right to (the sellable base).
     pub tracked: Uint128,
     /// Vesting that arrived after the first sale. Belongs to the miner and is not sold.

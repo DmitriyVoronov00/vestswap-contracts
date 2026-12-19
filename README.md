@@ -71,11 +71,23 @@ Known limitations:
   rule, not a contract one. A miner who decides not to sell receives the reward epoch by epoch.
 - The ban on buying from oneself does not stop a miner from buying with a second wallet;
   that is their right and an ordinary trade paid to themselves.
-- The tests simulate the chain as follows: a new vesting arrival is merged with the old one
-  and the term starts again. This must be checked against Gonka's real vesting module
-  before launch.
-- A slot's term is an upper estimate (`opening epoch + vesting_epochs`): the contract can see
-  only the vesting amount, not its schedule. Open a slot right after the reward arrives.
+- The tests simulate vesting the way Gonka's `x/streamvesting` does it: a new arrival is
+  spread over the next `vesting_epochs` on top of the existing schedule (the division
+  remainder goes to the first epoch) and one entry unlocks per epoch.
+- A slot's term is an estimate: the contract can see only the vesting amount, not its
+  schedule. A slot opens with `opening epoch + vesting_epochs`, so open it right after the
+  reward arrives. When more vesting reaches an open slot with no sales, the term becomes
+  the volume-weighted average of the old and the new part; the old part still locked is
+  estimated from the time since the slot was last synced, so a slot nobody touched for a
+  long time is priced the same as one synced every epoch.
+- `Quote` answers only for what `Buy` would accept: a slot that is not open or is off sale
+  returns the `NotForSale` error instead of a zero price.
+- Slots can be created at most 40 epochs ahead — as far as the network assigns reward
+  recipients.
+- `vesting_epochs` is fixed when the market is created. If network governance changes the
+  reward vesting period, the estimated term and the discount drift from reality; a new
+  market has to be deployed. `keeper_cap`, `min_payout` and `fee_min` have no upper bound in
+  the contract: check them before deployment, they cannot be changed later.
 - The vesting query was checked against the live network: for an address with no vesting it
   returns an empty list, not an error, so payouts after the full unlock are not blocked.
 - The contract needs wasmd with CosmWasm 2.0 support (`payload` in submessage replies).
@@ -88,7 +100,11 @@ Known limitations:
 ./scripts/build.sh
 ```
 
-Runs the tests and the official `cosmwasm/optimizer` (Docker required). Output:
+Runs the tests and the official `cosmwasm/optimizer` 0.16.1, pinned by digest (Docker
+required). That image builds with Rust 1.81, so `Cargo.lock` holds only dependencies this
+compiler can build, both crates declare `rust-version = "1.81"` and CI builds with 1.81 on
+every change. After `cargo update`, resolve with
+`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` and check that CI is green. Output:
 `artifacts/gnk_slot_vault.wasm`, `artifacts/gnk_slot_market.wasm` and `artifacts/checksums.txt`.
 The build is reproducible: publish the checksums so anyone can compare the code on chain
 with this repository.

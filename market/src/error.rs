@@ -13,6 +13,8 @@ pub enum ContractError {
     BadEpochList,
     #[error("epoch {epoch} has already started; only future epochs can be connected")]
     EpochNotFuture { epoch: u64 },
+    #[error("epoch {epoch} is too far ahead; reward recipients can be assigned up to epoch {last}")]
+    EpochTooFar { epoch: u64, last: u64 },
     #[error("slot for epoch {epoch} already exists")]
     SlotExists { epoch: u64 },
     #[error("rate {rate_ppm} ppm per epoch is above the maximum {max_ppm}")]

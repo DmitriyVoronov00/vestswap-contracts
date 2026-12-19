@@ -116,14 +116,17 @@ fn sync(deps: Deps, cfg: &Config, slot: &mut Slot) -> StdResult<()> {
     let locked = gonka::total_vesting(&deps.querier, &slot.vault, &cfg.denom)?;
     let known = slot.tracked + slot.extra;
     let now = locked + fresh;
+    // The term of an open slot moves only until its first sale, so only then is the epoch needed.
+    let repriced = if slot.sold_shares == 0 && slot.activated_epoch.is_some() {
+        Some(gonka::current_epoch(&deps.querier)?)
+    } else {
+        None
+    };
     if now > known {
         let top_up = now - known;
         if slot.sold_shares == 0 {
-            if slot.activated_epoch.is_some() {
-                // The term is computed only from the locked part of the top-up: sending plain
-                // coins to the vault must not increase the discount.
-                let vested = top_up.min(locked.saturating_sub(slot.tracked));
-                extend_term(deps, cfg, slot, vested)?;
+            if let Some(current) = repriced {
+                extend_term(cfg, slot, current, top_up, locked);
             }
             slot.tracked += top_up;
         } else {
@@ -135,6 +138,9 @@ fn sync(deps: Deps, cfg: &Config, slot: &mut Slot) -> StdResult<()> {
         let from_extra = gap.min(slot.extra);
         slot.extra -= from_extra;
         slot.tracked -= gap - from_extra;
+    }
+    if let Some(current) = repriced {
+        slot.synced_epoch = current;
     }
     if !fresh.is_zero() {
         let own = fresh.min(slot.tracked);
@@ -150,19 +156,32 @@ fn sync(deps: Deps, cfg: &Config, slot: &mut Slot) -> StdResult<()> {
 }
 
 /// More vesting arrived in an open slot with no sales: the term until full unlock is the
-/// volume-weighted average, rounded down ("dust" cannot increase the discount).
-fn extend_term(deps: Deps, cfg: &Config, slot: &mut Slot, vested: Uint128) -> StdResult<()> {
-    if vested.is_zero() {
-        return Ok(());
-    }
-    let current = gonka::current_epoch(&deps.querier)?;
+/// volume-weighted average of the old and the new vesting, rounded down.
+///
+/// `slot.tracked` is the vesting seen at the last sync (`slot.synced_epoch`) and part of it
+/// has unlocked since then, however long ago that was. The old vesting still locked is
+/// therefore estimated from the elapsed time, rounded up, and only what is locked above it
+/// counts as new. Plain coins sent to the vault are not locked and never extend the term.
+fn extend_term(cfg: &Config, slot: &mut Slot, current: u64, top_up: Uint128, locked: Uint128) {
     let left = slot.end_epoch.saturating_sub(current);
-    let term = Uint256::from(left) * Uint256::from(slot.tracked)
+    let left_then = slot.end_epoch.saturating_sub(slot.synced_epoch);
+    let expected = if left_then == 0 {
+        Uint128::zero()
+    } else {
+        let part = Uint256::from(slot.tracked) * Uint256::from(left);
+        let part = (part + Uint256::from(left_then - 1)) / Uint256::from(left_then);
+        Uint128::try_from(part).unwrap_or(Uint128::MAX)
+    };
+    let vested = top_up.min(locked.saturating_sub(expected));
+    if vested.is_zero() {
+        return;
+    }
+    let old = locked - vested;
+    let term = Uint256::from(left) * Uint256::from(old)
         + Uint256::from(cfg.vesting_epochs) * Uint256::from(vested);
-    let term = term / (Uint256::from(slot.tracked) + Uint256::from(vested));
+    let term = term / Uint256::from(locked);
     let term = Uint128::try_from(term).map(|t| t.u128() as u64).unwrap_or(cfg.vesting_epochs);
     slot.end_epoch = current + term.min(cfg.vesting_epochs);
-    Ok(())
 }
 
 fn accrued(acc_now: Uint256, acc_then: Uint256, shares: u32) -> Uint128 {
@@ -240,6 +259,12 @@ fn create_slots(deps: DepsMut, env: Env, info: MessageInfo, epochs: Vec<u64>, ra
         if epoch <= current {
             return Err(ContractError::EpochNotFuture { epoch });
         }
+        // The network does not assign a reward recipient further ahead, so such a slot
+        // could never receive its reward.
+        let last = current + MAX_EPOCHS_PER_CALL as u64;
+        if epoch > last {
+            return Err(ContractError::EpochTooFar { epoch, last });
+        }
         if MINER_SLOTS.has(deps.storage, (&info.sender, epoch)) {
             return Err(ContractError::SlotExists { epoch });
         }
@@ -264,6 +289,7 @@ fn create_slots(deps: DepsMut, env: Env, info: MessageInfo, epochs: Vec<u64>, ra
             for_sale: true,
             activated_epoch: None,
             end_epoch: 0,
+            synced_epoch: 0,
             tracked: Uint128::zero(),
             extra: Uint128::zero(),
             sold_shares: 0,
@@ -303,6 +329,7 @@ fn activate(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
     }
     slot.activated_epoch = Some(current);
     slot.end_epoch = current + cfg.vesting_epochs;
+    slot.synced_epoch = current;
     SLOTS.save(deps.storage, slot_id, &slot)?;
     Ok(Response::new()
         .add_attribute("action", "activate")
@@ -660,6 +687,14 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         }
         QueryMsg::Quote { slot_id, shares } => {
             let mut slot = SLOTS.load(deps.storage, slot_id)?;
+            // Same checks as Buy: a slot that is not on sale has no price, and a quote of zero
+            // must never be mistaken for one.
+            if slot.activated_epoch.is_none() || !slot.for_sale {
+                return Err(StdError::generic_err(ContractError::NotForSale.to_string()));
+            }
+            if shares == 0 || shares > TOTAL_SHARES - slot.sold_shares {
+                return Err(StdError::generic_err(ContractError::NotEnoughShares.to_string()));
+            }
             sync(deps, &cfg, &mut slot)?;
             let locked = slot.tracked;
             let remaining = remaining_epochs(&slot, gonka::current_epoch(&deps.querier)?);

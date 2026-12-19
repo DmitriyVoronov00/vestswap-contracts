@@ -6,9 +6,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-OPTIMIZER="${OPTIMIZER:-cosmwasm/optimizer:0.16.1}"
+# Pinned by digest, not only by tag: the same image for everyone who checks the checksums.
+# 0.16.1 builds with Rust 1.81 for CosmWasm 2.x (Gonka runs wasmd 0.54); optimizer 0.17+
+# targets CosmWasm 3 and its output would not run on the network.
+OPTIMIZER="${OPTIMIZER:-cosmwasm/optimizer:0.16.1@sha256:b9c92b2900b7ebaab3499203615c1b8589592bc557355ed3432e48851ffde69e}"
 
-cargo test
+cargo test --locked
 
 docker run --rm \
   -v "$(pwd)":/code \

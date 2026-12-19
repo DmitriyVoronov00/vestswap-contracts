@@ -2,6 +2,9 @@
 name = "gnk-slot-market"
 version = "1.0.0"
 edition = "2021"
+# The official cosmwasm/optimizer 0.16.1 builds with Rust 1.81: every dependency in
+# Cargo.lock must build with it.
+rust-version = "1.81"
 license = "Apache-2.0"
 
 [lib]
