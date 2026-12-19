@@ -692,8 +692,13 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             if slot.activated_epoch.is_none() || !slot.for_sale {
                 return Err(StdError::generic_err(ContractError::NotForSale.to_string()));
             }
-            if shares == 0 || shares > TOTAL_SHARES - slot.sold_shares {
+            let free = TOTAL_SHARES - slot.sold_shares;
+            if shares == 0 || shares > free {
                 return Err(StdError::generic_err(ContractError::NotEnoughShares.to_string()));
+            }
+            if shares < MIN_BUY_SHARES && shares != free {
+                let err = ContractError::PurchaseTooSmall { min_shares: MIN_BUY_SHARES };
+                return Err(StdError::generic_err(err.to_string()));
             }
             sync(deps, &cfg, &mut slot)?;
             let locked = slot.tracked;
@@ -709,7 +714,9 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         QueryMsg::Routed { slot_id } => {
             let slot = SLOTS.load(deps.storage, slot_id)?;
             let to = gonka::claim_recipient(&deps.querier, &slot.miner, slot.epoch)?;
-            to_json_binary(&(to.as_deref() == Some(slot.vault.as_str())))
+            // Bech32 is valid in all-uppercase too and the network pays that address just the
+            // same, so the comparison ignores case.
+            to_json_binary(&to.is_some_and(|r| r.eq_ignore_ascii_case(slot.vault.as_str())))
         }
     }
 }

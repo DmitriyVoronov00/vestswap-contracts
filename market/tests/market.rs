@@ -445,6 +445,37 @@ fn quote_is_refused_for_a_slot_that_is_not_on_sale() {
 }
 
 #[test]
+fn quote_refuses_what_buy_would_refuse_as_too_small() {
+    let mut w = World::new();
+    let id = w.connect(START_EPOCH + 1, 1000);
+    w.next_epoch();
+    w.next_epoch();
+    w.claim_reward(START_EPOCH + 1, 1000 * GNK);
+    let (miner, buyer) = (w.miner.clone(), w.buyer.clone());
+    w.exec(&miner, ExecuteMsg::Activate { slot_id: id }, 0).unwrap();
+    let quote = |w: &World, shares: u32| -> Result<QuoteResponse, String> {
+        w.app
+            .wrap()
+            .query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares })
+            .map_err(|e| e.to_string())
+    };
+    // Below 0.1% of the slot and not the whole remainder: no price, exactly as in Buy.
+    assert!(quote(&w, 500).unwrap_err().contains("purchase is below the minimum of 1000 shares"));
+    assert!(quote(&w, 999).unwrap_err().contains("purchase is below the minimum of 1000 shares"));
+    assert!(quote(&w, 1_000).is_ok());
+    assert_eq!(w.buy(&buyer, id, 500, 1000 * GNK).unwrap_err().downcast::<ContractError>().unwrap(),
+        ContractError::PurchaseTooSmall { min_shares: 1_000 });
+    // A remainder smaller than the minimum can be quoted and bought, but only whole.
+    w.buy(&buyer, id, 999_600, 1000 * GNK).unwrap();
+    assert!(quote(&w, 399).unwrap_err().contains("purchase is below the minimum of 1000 shares"));
+    let last = quote(&w, 400).unwrap();
+    let before = w.balance(&buyer);
+    w.buy(&buyer, id, 400, last.total.u128()).unwrap();
+    assert_eq!(before - w.balance(&buyer), last.total.u128());
+    assert_eq!(w.slot(id).slot.sold_shares, 1_000_000);
+}
+
+#[test]
 fn vault_address_is_known_in_advance_and_routing_is_checked() {
     let mut w = World::new();
     let predicted: String = w
@@ -456,6 +487,12 @@ fn vault_address_is_known_in_advance_and_routing_is_checked() {
     assert_eq!(w.slot(id).slot.vault.to_string(), predicted);
     let routed = |w: &World| -> bool { w.app.wrap().query_wasm_smart(&w.market, &QueryMsg::Routed { slot_id: id }).unwrap() };
     assert!(routed(&w));
+    // The network accepts an all-uppercase bech32 address and pays it just the same.
+    let key = (w.miner.to_string(), START_EPOCH + 1);
+    w.chain.borrow_mut().recipients.insert(key.clone(), predicted.to_uppercase());
+    assert!(routed(&w));
+    w.chain.borrow_mut().recipients.insert(key, w.buyer.to_string());
+    assert!(!routed(&w));
     w.chain.borrow_mut().recipients.clear();
     assert!(!routed(&w));
 }

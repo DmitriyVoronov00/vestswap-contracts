@@ -81,7 +81,10 @@ Known limitations:
   estimated from the time since the slot was last synced, so a slot nobody touched for a
   long time is priced the same as one synced every epoch.
 - `Quote` answers only for what `Buy` would accept: a slot that is not open or is off sale
-  returns the `NotForSale` error instead of a zero price.
+  returns the `NotForSale` error instead of a zero price, and an amount below the 0.1%
+  minimum that is not the whole remainder returns `PurchaseTooSmall`.
+- `Routed` compares addresses ignoring case: the network accepts an all-uppercase bech32
+  recipient and pays it just the same.
 - Slots can be created at most 40 epochs ahead — as far as the network assigns reward
   recipients.
 - `vesting_epochs` is fixed when the market is created. If network governance changes the
@@ -91,6 +94,27 @@ Known limitations:
 - The vesting query was checked against the live network: for an address with no vesting it
   returns an empty list, not an error, so payouts after the full unlock are not blocked.
 - The contract needs wasmd with CosmWasm 2.0 support (`payload` in submessage replies).
+
+## Known limits
+
+None of these lets anyone take or lock funds; they are stated so nobody has to discover them.
+
+- **The remaining term is an estimate.** The network reports one locked total per vault, not
+  a schedule, so `extend_term` derives the term from volume and elapsed time. Several
+  top-ups with no sync in between make it slightly long (a slightly larger discount for the
+  buyer); a late opening or a slashed schedule makes it slightly short. `Quote` and `Buy`
+  always use the same term, and the error is bounded by `vesting_epochs`.
+- **The config is immutable and tied to the network's vesting period.** `vesting_epochs`
+  must equal the network's reward vesting (180 today). If governance changes it, a new
+  market has to be created; existing slots keep paying out.
+- **A market is only as honest as its config.** Anyone can create another market from the
+  same code with a different `fee_address`, `fee_min`, `keeper_cap`, `min_payout` or
+  `vesting_epochs`. Check `Config` and the market address before trading; an interface
+  should pin the official address and show the config. `fee_address` must be able to
+  receive coins, otherwise every `Buy` reverts.
+- **Gas.** `CreateSlots` with 40 epochs creates 40 vaults, and `Distribute` with
+  `limit: 100` sends up to 200 transfers. Measure both against the block gas limit on a
+  testnet; `limit` and the number of epochs per call can be lowered by the caller.
 
 ## Mainnet launch
 
@@ -145,8 +169,15 @@ purchase and a distribution.
 ### 4. Before the public launch
 
 - An independent audit of the contract.
-- A trial trade for a small amount: connecting an epoch, the reward arriving, a purchase,
-  a distribution, `Claim`, withdrawing the unsold part.
+- A trial run on a testnet, then a trial trade for a small amount on mainnet. It must
+  confirm what no unit test can:
+  - `MsgSetClaimRecipients` accepts a vault (a 32-byte contract address) as the recipient
+    and `Routed` returns `true`;
+  - the epoch reward and its vesting are credited to the vault, and `Slot` reports the
+    locked amount;
+  - `Activate`, `Buy` (price to the miner, fee to `fee_address`, excess returned),
+    `Distribute`, `Claim` and `WithdrawUnsold` each move exactly the quoted amounts;
+  - `CreateSlots` with 40 epochs and `Distribute` with `limit: 100` fit in a block.
 
 ## Contributing
 
