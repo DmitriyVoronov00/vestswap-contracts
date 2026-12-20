@@ -116,6 +116,37 @@ None of these lets anyone take or lock funds; they are stated so nobody has to d
   `limit: 100` sends up to 200 transfers. Measure both against the block gas limit on a
   testnet; `limit` and the number of epochs per call can be lowered by the caller.
 
+## Incident playbook
+
+The contracts have no owner, no pause and no upgrade path. This is deliberate: nobody,
+including the authors, can freeze or move anyone's funds. It also means that a problem is
+handled by the users themselves, with the messages below, and none of them needs
+permission from anyone.
+
+If a bug is suspected in the contract, in the chain's vesting module or in an interface:
+
+1. **Stop new purchases.** Interfaces hide the Buy action and say why. Each miner calls
+   `SetForSale { slot_id, for_sale: false }` on their open slots; a slot that was never
+   opened is simply left unopened.
+2. **Miners take what is theirs.** `WithdrawUnsold { slot_id }` sends the miner's unlocked
+   part of each slot to their wallet, with no fee. For epochs that have not ended yet, the
+   miner can point the reward back to their own address with the network's
+   `MsgSetClaimRecipients`.
+3. **Buyers take what is theirs.** `Claim { slot_id }` sends everything accrued on a
+   position to its owner. It does not depend on the keeper, on the site or on the slot
+   being for sale. Vesting that is still locked stays in the slot's vault and can be
+   claimed the same way as it unlocks.
+4. **Report it privately**, as described in `SECURITY.md`, so that the details are public
+   only after users have had time to act.
+5. **If the code has to change, a new market is created.** The fixed code is uploaded, a
+   new market is instantiated and interfaces switch to its address. The old market keeps
+   working: existing positions and unsold parts stay claimable there for as long as the
+   chain runs.
+
+Before trusting any market address, compare the code on chain with this repository:
+`inferenced query wasm code-info <code_id>` must show the checksum published in
+`artifacts/checksums.txt` for the audited commit.
+
 ## Mainnet launch
 
 ### 1. Build
