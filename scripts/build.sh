@@ -13,11 +13,22 @@ OPTIMIZER="${OPTIMIZER:-cosmwasm/optimizer:0.16.1@sha256:b9c92b2900b7ebaab349920
 
 cargo test --locked
 
-docker run --rm \
-  -v "$(pwd)":/code \
-  --mount type=volume,source="vestswap_cache",target=/target \
-  --mount type=volume,source=registry_cache,target=/usr/local/cargo/registry \
-  "$OPTIMIZER"
+# One run per contract, vault first. The optimizer's workspace mode only picks up
+# packages under a contracts/ directory, which this repository does not have, so each
+# package is passed as the project directory instead. The second run adds its file to
+# artifacts/ and rewrites checksums.txt with both.
+rm -rf artifacts
+for contract in vault market; do
+  docker run --rm \
+    -v "$(pwd)":/code \
+    --mount type=volume,source="vestswap_cache",target=/target \
+    --mount type=volume,source=registry_cache,target=/usr/local/cargo/registry \
+    "$OPTIMIZER" "./$contract"
+done
+
+for wasm in gnk_slot_vault.wasm gnk_slot_market.wasm; do
+  test -s "artifacts/$wasm" || { echo "Build failed: artifacts/$wasm is missing" >&2; exit 1; }
+done
 
 echo
 echo "Done:"
