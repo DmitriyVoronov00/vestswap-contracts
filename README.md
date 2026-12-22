@@ -164,6 +164,12 @@ every change. After `cargo update`, resolve with
 The build is reproducible: publish the checksums so anyone can compare the code on chain
 with this repository.
 
+No Docker at hand? The `Release build` workflow runs the same script on GitHub: open
+Actions → Release build → Run workflow, then download the `vestswap-wasm` artifact from the
+finished run and unpack it into `artifacts/`. Pushing a tag such as `v1.0.0` also attaches
+the three files to a GitHub release. The checksums are printed in the run summary; a local
+`./scripts/build.sh` on the same commit must give the same ones.
+
 ### 2. Upload and create the market
 
 ```sh

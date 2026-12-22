@@ -1,0 +1,66 @@
+name: Release build
+
+# Builds the deployable wasm files with the official CosmWasm optimizer, the same way
+# ./scripts/build.sh does locally, so nobody needs Docker on their own machine.
+#   - Run it by hand (Actions → Release build → Run workflow) to get the files as a
+#     downloadable artifact of the run.
+#   - Push a tag like v1.0.0 to also attach them to a GitHub release.
+# The build is reproducible: a local ./scripts/build.sh on the same commit must print
+# the same checksums.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Actions are pinned to commits, not tags: a moved tag cannot change what runs here.
+jobs:
+  build:
+    name: Optimized wasm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.81.0
+      - name: Test and build with the pinned optimizer
+        run: ./scripts/build.sh
+      - name: Publish the checksums in the run summary
+        run: |
+          {
+            echo "### Checksums for commit \`$GITHUB_SHA\`"
+            echo
+            echo '```'
+            cat artifacts/checksums.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vestswap-wasm
+          path: |
+            artifacts/gnk_slot_vault.wasm
+            artifacts/gnk_slot_market.wasm
+            artifacts/checksums.txt
+          if-no-files-found: error
+
+  release:
+    name: Attach to the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: vestswap-wasm
+          path: artifacts
+      - name: Create the release with the wasm files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            artifacts/gnk_slot_vault.wasm artifacts/gnk_slot_market.wasm artifacts/checksums.txt \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
