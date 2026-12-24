@@ -19,13 +19,13 @@ KEYRING="${KEYRING:-file}"
 # Market parameters. They cannot be changed after creation.
 DENOM="${DENOM:-ngonka}"
 VESTING_EPOCHS="${VESTING_EPOCHS:-180}"     # the network's RewardVestingPeriod
-KEEPER_BPS="${KEEPER_BPS:-10}"              # distribution reward: 0.1%; 0 — off; maximum 100
-KEEPER_CAP="${KEEPER_CAP:-50000000}"        # cap per delivery: 0.05 GNK
+KEEPER_BPS=0                              # distribution has no reward
+KEEPER_CAP=0                              # no deductions from buyer payouts
 MIN_PAYOUT="${MIN_PAYOUT:-1000000000}"      # delivery threshold: 1 GNK
-# Market fee on every purchase: a share of the price, but at least the minimum. Charged on top of the price.
+# Fixed protocol fee. An optional interface fee is selected in Buy, not at deployment.
 : "${FEE_ADDRESS:?Set the wallet that receives the market fee: FEE_ADDRESS=gonka1...}"
-FEE_BPS="${FEE_BPS:-50}"                    # 0.5% of the price; maximum 300
-FEE_MIN="${FEE_MIN:-1000000000}"            # at least 1 GNK per purchase
+FEE_BPS=10                                # fixed protocol fee: 0.1%
+FEE_MIN=100000000                         # fixed protocol minimum: 0.1 GNK
 
 for f in artifacts/gnk_slot_vault.wasm artifacts/gnk_slot_market.wasm; do
   [ -f "$f" ] || { echo "Missing $f — run ./scripts/build.sh first" >&2; exit 1; }

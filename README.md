@@ -7,19 +7,48 @@ An open CosmWasm contract for the Gonka network: miners sell the vesting of thei
 
 The market has no owner and no admin: its parameters are set at creation and never change.
 
+## Deployment compatibility
+
+This source removes distribution rewards. Previously deployed immutable markets are
+not changed by a website update: build and deploy a new market, verify its `Config` and
+checksum, then connect the site to the new address. Existing slots and positions remain
+on their original market and must still be claimed there. This source also adds two-tier purchase fees. The site detects the new capability
+from `Config.interface_fee_max_bps`; it keeps legacy markets on their original single fee.
+
+## Two-tier fee examples
+
+Both parts use the miner price, not the total payment. For VestSwap (10 + 40 bps):
+
+| Miner price | Protocol fee | Interface fee | Total buyer payment |
+| --- | --- | --- | --- |
+| 10 GNK | 0.1 GNK (minimum) | 0.04 GNK | 10.14 GNK |
+| 100 GNK | 0.1 GNK | 0.4 GNK | 100.5 GNK |
+| 1,000 GNK | 1 GNK | 4 GNK | 1,005 GNK |
+
+Example message (replace the recipient with a valid receiving wallet):
+
+```json
+{"buy":{"slot_id":1,"shares":1000,"max_price":"10140000000","recipient":null,"interface_fee":{"recipient":"<interface-wallet>","bps":40}}}
+```
+
+The example max_price is only illustrative; quote the actual slot and share first.
+Third-party interfaces can use the same deployed market without deploying their own,
+while the mandatory protocol fee still goes to that market's immutable fee_address.
+There is no UpdateConfig, migration entry point, owner, pause or distribution reward.
+
 ## Tests
 
 ```sh
 cargo test
 ```
 
-- `market/src/pricing.rs` — pricing formula, fee, distribution reward.
+- `market/src/pricing.rs` — pricing formula and market fee.
 - `market/tests/market.rs` — end-to-end scenarios on `cw-multi-test`: real market and vault
   messages, with the Gonka chain simulated (epochs, vesting and reward recipients answer the
   same gRPC queries). Covered: connecting future epochs only, opening a slot only by its miner
   and only after the reward arrives, payment to the miner and the market fee (a share of the
   price and a minimum per purchase), `max_price`, the 3% fee rate cap, the minimum purchase,
-  distribution with its reward and cap, the delivery threshold, free `Claim`, switching
+  full distribution without a caller reward, the delivery threshold, free `Claim`, switching
   delivery off, withdrawing the unsold part, vault protection, and that over 180 epochs all
   vesting reaches the share owners.
 
@@ -53,12 +82,21 @@ What the contract guarantees and how it is tested (`market/tests/market.rs`, "se
   from sale. No discount, market fee or distribution reward applies. A miner cannot buy a
   share in their own slot (`OwnSlot`): it would give them nothing but would leave a fake
   trade in the history.
-- **There is one market fee, the same for every purchase:** `fee_bps` of the price, but at
-  least `fee_min`, on top of the price, sent to `fee_address`. It is set when the market is
-  created and never changes; an interface can neither raise nor bypass it, and the buyer's
-  `max_price` includes it.
-- **Caps are hard-coded:** market fee rate ≤ 3%, distribution reward ≤ 1% and at most
-  `keeper_cap` per delivery.
+- **Mandatory protocol fee:** 0.1% (10 bps) of the miner price, minimum 0.1 GNK
+  (100,000,000 ngonka), sent to immutable `fee_address`. Creation rejects other rates
+  or minima. No interface can bypass or redirect it.
+- **Optional interface fee:** `Buy.interface_fee = {recipient, bps}` lets any interface
+  choose its own recipient and rate up to 290 bps (2.9%). Omitting it or setting it to
+  null means no interface fee. VestSwap sends 40 bps (0.4%) to `fee_address`.
+  Both fees are paid by the buyer on top of the miner price; `max_price` includes both.
+  Each percentage rounds down independently; the minimum applies only to the protocol
+  part. Small purchases can therefore exceed 3% in effective cost, not in rate.
+  `Quote` accepts the same optional field and returns `protocol_fee`, `interface_fee`,
+  combined `fee` and `total`. An interface recipient cannot be the market or slot vault.
+  Invalid or unpayable recipients cause the entire purchase to revert.
+- **No distribution reward:** buyers receive each delivered amount in full. The caller
+  pays network gas; `keeper_bps` and `keeper_cap` must both be zero at creation.
+- **The combined purchase fee rate is capped at 3% (10 + 290 bps).**
 - **A vault obeys only the market**, and neither contract has an admin or upgrades.
 
 Known limitations:
@@ -89,7 +127,7 @@ Known limitations:
   recipients.
 - `vesting_epochs` is fixed when the market is created. If network governance changes the
   reward vesting period, the estimated term and the discount drift from reality; a new
-  market has to be deployed. `keeper_cap`, `min_payout` and `fee_min` have no upper bound in
+  market has to be deployed. `min_payout` has no upper bound in
   the contract: check them before deployment, they cannot be changed later.
 - The vesting query was checked against the live network: for an address with no vesting it
   returns an empty list, not an error, so payouts after the full unlock are not blocked.
@@ -108,7 +146,7 @@ None of these lets anyone take or lock funds; they are stated so nobody has to d
   must equal the network's reward vesting (180 today). If governance changes it, a new
   market has to be created; existing slots keep paying out.
 - **A market is only as honest as its config.** Anyone can create another market from the
-  same code with a different `fee_address`, `fee_min`, `keeper_cap`, `min_payout` or
+  same code with a different `fee_address`, `min_payout` or
   `vesting_epochs`. Check `Config` and the market address before trading; an interface
   should pin the official address and show the config. `fee_address` must be able to
   receive coins, otherwise every `Buy` reverts.
@@ -183,12 +221,12 @@ network fees. Parameters are set with environment variables (defaults in bracket
 | Variable | Meaning |
 | --- | --- |
 | `VESTING_EPOCHS` (180) | how many epochs the network spreads a reward's vesting over |
-| `KEEPER_BPS` (10) | distribution reward, in 0.01%; 0 — off; maximum 100 |
-| `KEEPER_CAP` (50000000) | cap on the reward per delivery, ngonka |
+| `KEEPER_BPS` (0) | fixed to zero; no distribution reward |
+| `KEEPER_CAP` (0) | fixed to zero; nonzero values are rejected by the contract |
 | `MIN_PAYOUT` (1000000000) | distribution does not deliver amounts below this, ngonka |
 | `FEE_ADDRESS` (required) | wallet that receives the market fee |
-| `FEE_BPS` (50) | market fee per purchase, in 0.01%; default 0.5%; maximum 300 |
-| `FEE_MIN` (1000000000) | smallest fee per purchase, ngonka; default 1 GNK |
+| `FEE_BPS` (fixed 10) | mandatory protocol rate: 0.1%; cannot be overridden |
+| `FEE_MIN` (fixed 100000000) | mandatory protocol minimum: 0.1 GNK; cannot be overridden |
 | `CHAIN_ID`, `NODE`, `GAS_PRICES`, `KEYRING`, `BIN` | network and CLI |
 
 Run both steps on a test network first: measure the gas for connecting 20 epochs, a
@@ -200,7 +238,9 @@ purchase and a distribution.
 2. Distribution keeper: create a separate wallet, fund it with GNK for network fees and
    add its mnemonic to the `KEEPER_MNEMONIC` secret. The keeper calls `Distribute` once an
    hour. Slots are opened by the miners themselves, in the dashboard or with their own
-   script using the miner's key.
+   script using the miner's key. The service funds all keeper gas: no reward is deducted
+   from buyer payouts. Rising gas costs can delay service-funded delivery; buyers can
+   always call `Claim` themselves and pay their own network fee.
 3. Check the "Launch checklist" in the admin: every item must be ticked.
 
 ### 4. Before the public launch
@@ -212,7 +252,7 @@ purchase and a distribution.
     and `Routed` returns `true`;
   - the epoch reward and its vesting are credited to the vault, and `Slot` reports the
     locked amount;
-  - `Activate`, `Buy` (price to the miner, fee to `fee_address`, excess returned),
+  - `Activate`, `Buy` (price to the miner, protocol fee to `fee_address`, optional interface fee to its recipient, excess returned),
     `Distribute`, `Claim` and `WithdrawUnsold` each move exactly the quoted amounts;
   - `CreateSlots` with 40 epochs and `Distribute` with `limit: 100` fit in a block.
 

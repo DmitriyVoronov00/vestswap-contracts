@@ -12,7 +12,7 @@ use gnk_slot_vault::{ExecuteMsg as VaultExecute, InstantiateMsg as VaultInit, Pa
 use crate::error::ContractError;
 use crate::gonka;
 use crate::msg::{
-    ExecuteMsg, InstantiateMsg, PositionResponse, QueryMsg, QuoteResponse, SlotResponse,
+    ExecuteMsg, InstantiateMsg, InterfaceFee, PositionResponse, QueryMsg, QuoteResponse, SlotResponse,
 };
 use crate::pricing::{self, TOTAL_SHARES};
 use crate::state::{
@@ -21,8 +21,11 @@ use crate::state::{
 
 /// Hard cap on the market fee rate: 3%.
 pub const MAX_FEE_BPS: u16 = 300;
-/// Hard cap on the delivery reward: 1%.
-pub const MAX_KEEPER_BPS: u16 = 100;
+pub const PROTOCOL_FEE_BPS: u16 = 10;
+pub const PROTOCOL_FEE_MIN: Uint128 = Uint128::new(100_000_000);
+pub const MAX_INTERFACE_FEE_BPS: u16 = MAX_FEE_BPS - PROTOCOL_FEE_BPS;
+/// Distribution never pays a reward to the caller.
+pub const MAX_KEEPER_BPS: u16 = 0;
 /// The network lets a recipient be assigned at most 40 epochs ahead.
 pub const MAX_EPOCHS_PER_CALL: usize = 40;
 /// Smallest purchase: 0.1% of the slot (less only when it is the whole unsold remainder).
@@ -45,11 +48,11 @@ pub fn instantiate(deps: DepsMut, env: Env, _info: MessageInfo, msg: Instantiate
     if msg.vesting_epochs == 0 || msg.vesting_epochs > 100_000 {
         return Err(ContractError::InvalidConfig("vesting_epochs out of range".into()));
     }
-    if msg.keeper_bps > MAX_KEEPER_BPS {
-        return Err(ContractError::InvalidConfig("keeper_bps above 100".into()));
+    if msg.keeper_bps != 0 || !msg.keeper_cap.is_zero() {
+        return Err(ContractError::InvalidConfig("distribution rewards are disabled".into()));
     }
-    if msg.fee_bps > MAX_FEE_BPS {
-        return Err(ContractError::InvalidConfig("fee_bps above 300".into()));
+    if msg.fee_bps != PROTOCOL_FEE_BPS || msg.fee_min != PROTOCOL_FEE_MIN {
+        return Err(ContractError::InvalidConfig("protocol fee must be 10 bps with a 100000000 ngonka minimum".into()));
     }
     // A fee sent to the market itself would be stuck in it forever.
     let fee_address = deps.api.addr_validate(&msg.fee_address)?;
@@ -70,6 +73,7 @@ pub fn instantiate(deps: DepsMut, env: Env, _info: MessageInfo, msg: Instantiate
             fee_address,
             fee_bps: msg.fee_bps,
             fee_min: msg.fee_min,
+            interface_fee_max_bps: MAX_INTERFACE_FEE_BPS,
         },
     )?;
     NEXT_ID.save(deps.storage, &1)?;
@@ -83,8 +87,8 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> R
         ExecuteMsg::Activate { slot_id } => activate(deps, info, slot_id),
         ExecuteMsg::SetRate { slot_id, rate_ppm } => set_rate(deps, info, slot_id, rate_ppm),
         ExecuteMsg::SetForSale { slot_id, for_sale } => set_for_sale(deps, info, slot_id, for_sale),
-        ExecuteMsg::Buy { slot_id, shares, max_price, recipient } => {
-            buy(deps, env, info, slot_id, shares, max_price, recipient)
+        ExecuteMsg::Buy { slot_id, shares, max_price, recipient, interface_fee } => {
+            buy(deps, env, info, slot_id, shares, max_price, recipient, interface_fee)
         }
         ExecuteMsg::SetDelivery { slot_id, recipient, auto } => {
             set_delivery(deps, env, info, slot_id, recipient, auto)
@@ -380,6 +384,21 @@ fn withdraw_unsold(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
 
 // ───────────────────────── buyer ─────────────────────────
 
+/// The same validation is used by Quote and Buy. No caller can redirect the protocol fee.
+fn purchase_interface_fee(
+    deps: Deps, env: &Env, slot: &Slot, price: Uint128, fee: Option<InterfaceFee>,
+) -> StdResult<(Option<Addr>, Uint128)> {
+    let Some(fee) = fee else { return Ok((None, Uint128::zero())); };
+    if fee.bps > MAX_INTERFACE_FEE_BPS {
+        return Err(StdError::generic_err("interface fee exceeds 290 bps"));
+    }
+    let recipient = deps.api.addr_validate(&fee.recipient)?;
+    if recipient == env.contract.address || recipient == slot.vault {
+        return Err(StdError::generic_err("interface fee recipient cannot be the market or slot vault"));
+    }
+    Ok((Some(recipient), pricing::fee(price, fee.bps, Uint128::zero())))
+}
+
 fn buy(
     deps: DepsMut,
     env: Env,
@@ -388,6 +407,7 @@ fn buy(
     shares: u32,
     max_price: Uint128,
     recipient: Option<String>,
+    interface_fee: Option<InterfaceFee>,
 ) -> Res {
     let cfg = CONFIG.load(deps.storage)?;
     let mut slot = SLOTS.load(deps.storage, slot_id)?;
@@ -419,10 +439,10 @@ fn buy(
     let n = remaining_epochs(&slot, gonka::current_epoch(&deps.querier)?);
     let price = pricing::price(locked, n, slot.rate_ppm, shares);
 
-    // The market fee is the same for every purchase, whatever interface it comes through:
-    // its size and recipient are set when the market is created and never change.
-    let fee_amount = pricing::fee(price, cfg.fee_bps, cfg.fee_min);
-    let total = price + fee_amount;
+    let (interface_recipient, interface_amount) = purchase_interface_fee(deps.as_ref(), &env, &slot, price, interface_fee)?;
+    let protocol_amount = pricing::fee(price, cfg.fee_bps, cfg.fee_min);
+    let fee_amount = protocol_amount.checked_add(interface_amount).map_err(StdError::overflow)?;
+    let total = price.checked_add(fee_amount).map_err(StdError::overflow)?;
     // Nominal of the purchased share at trade time: the trade history shows volume and return from it.
     let nominal = locked.multiply_ratio(shares, TOTAL_SHARES);
     // Buyer protection: if the miner raised the price in the meantime, the trade is rejected.
@@ -470,8 +490,11 @@ fn buy(
     let coin = |amount: Uint128| vec![Coin { denom: cfg.denom.clone(), amount }];
     let mut msgs: Vec<CosmosMsg> =
         vec![BankMsg::Send { to_address: slot.miner.to_string(), amount: coin(price) }.into()];
-    if !fee_amount.is_zero() {
-        msgs.push(BankMsg::Send { to_address: cfg.fee_address.to_string(), amount: coin(fee_amount) }.into());
+    msgs.push(BankMsg::Send { to_address: cfg.fee_address.to_string(), amount: coin(protocol_amount) }.into());
+    if let Some(address) = interface_recipient {
+        if !interface_amount.is_zero() {
+            msgs.push(BankMsg::Send { to_address: address.to_string(), amount: coin(interface_amount) }.into());
+        }
     }
     if sent > total {
         msgs.push(BankMsg::Send { to_address: info.sender.to_string(), amount: coin(sent - total) }.into());
@@ -483,6 +506,8 @@ fn buy(
         .add_attribute("shares", shares.to_string())
         .add_attribute("price", price)
         .add_attribute("fee", fee_amount)
+        .add_attribute("protocol_fee", protocol_amount)
+        .add_attribute("interface_fee", interface_amount)
         // Everything the trade feed needs is in the event itself: the history can be rebuilt
         // from the chain without this service and without querying past blocks.
         .add_attribute("buyer", info.sender)
@@ -536,18 +561,16 @@ fn claim(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
 
 // ───────────────────────── distribution ─────────────────────────
 
-/// Open to anyone. Delivers accrued amounts to buyers who have not switched off
-/// automatic delivery. The caller receives `keeper_bps` of each delivered amount, but no
-/// more than `keeper_cap` per delivery. Amounts below `min_payout` are skipped, so
-/// frequent empty calls earn nothing and the reward does not depend on how often the
-/// function is called.
+/// Open to anyone. Delivers accrued amounts in full to buyers who have not switched off
+/// automatic delivery. The caller pays network gas and receives no reward.
+/// Amounts below `min_payout` are skipped and keep accruing.
 ///
 /// Each delivery is a separate submessage. If a transfer to a recipient is impossible
 /// (for example, the address is blocked for transfers on chain), only that delivery is
 /// rolled back: the coins stay with the buyer and everyone else is paid.
 fn distribute(
     deps: DepsMut,
-    info: MessageInfo,
+    _info: MessageInfo,
     slot_id: u64,
     start_after: Option<String>,
     limit: Option<u32>,
@@ -565,7 +588,6 @@ fn distribute(
         .collect::<StdResult<_>>()?;
 
     let mut deliveries: Vec<SubMsg> = vec![];
-    let mut reward_total = Uint128::zero();
     let mut delivered = Uint128::zero();
     let last = page.last().map(|(a, _)| a.to_string());
     let full_page = page.len() == limit;
@@ -579,17 +601,12 @@ fn distribute(
             POSITIONS.save(deps.storage, (slot_id, &holder), &pos)?;
             continue;
         }
-        let reward = pricing::keeper_reward(amount, cfg.keeper_bps, cfg.keeper_cap);
         pos.pending = Uint128::zero();
-        pos.received += amount - reward;
+        pos.received += amount;
         slot.undistributed -= amount;
-        reward_total += reward;
-        delivered += amount - reward;
-        let net = amount - reward;
-        let payouts = vec![
-            Payout { to: pos.recipient.to_string(), amount: net },
-            Payout { to: info.sender.to_string(), amount: reward },
-        ];
+        delivered += amount;
+        let net = amount;
+        let payouts = vec![Payout { to: pos.recipient.to_string(), amount }];
         let failed = Delivery { slot_id, holder: holder.clone(), amount, net };
         deliveries.push(
             SubMsg::reply_on_error(vault_pay(&slot, &cfg.denom, payouts)?, DELIVERY_REPLY)
@@ -603,7 +620,7 @@ fn distribute(
         .add_attribute("action", "distribute")
         .add_attribute("slot_id", slot_id.to_string())
         .add_attribute("delivered", delivered)
-        .add_attribute("keeper_reward", reward_total);
+        .add_attribute("keeper_reward", "0");
     if full_page {
         if let Some(l) = last {
             res = res.add_attribute("next", l);
@@ -685,7 +702,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             }
             to_json_binary(&out)
         }
-        QueryMsg::Quote { slot_id, shares } => {
+        QueryMsg::Quote { slot_id, shares, interface_fee } => {
             let mut slot = SLOTS.load(deps.storage, slot_id)?;
             // Same checks as Buy: a slot that is not on sale has no price, and a quote of zero
             // must never be mistaken for one.
@@ -704,8 +721,11 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             let locked = slot.tracked;
             let remaining = remaining_epochs(&slot, gonka::current_epoch(&deps.querier)?);
             let price = pricing::price(locked, remaining, slot.rate_ppm, shares);
-            let fee = pricing::fee(price, cfg.fee_bps, cfg.fee_min);
-            to_json_binary(&QuoteResponse { price, fee, total: price + fee, locked, remaining_epochs: remaining })
+            let (_, interface_amount) = purchase_interface_fee(deps, &env, &slot, price, interface_fee)?;
+            let protocol_fee = pricing::fee(price, cfg.fee_bps, cfg.fee_min);
+            let fee = protocol_fee.checked_add(interface_amount).map_err(StdError::overflow)?;
+            let total = price.checked_add(fee).map_err(StdError::overflow)?;
+            to_json_binary(&QuoteResponse { price, fee, protocol_fee, interface_fee: interface_amount, total, locked, remaining_epochs: remaining })
         }
         QueryMsg::VaultAddress { miner, epoch } => {
             let miner = deps.api.addr_validate(&miner)?;
@@ -736,4 +756,24 @@ fn slot_view(deps: Deps, cfg: &Config, mut slot: Slot, current_epoch: u64) -> St
         full_price: pricing::price(locked, remaining, slot.rate_ppm, TOTAL_SHARES),
         slot,
     })
+}
+
+#[cfg(test)]
+mod distribution_config_tests {
+    use super::*;
+    use cosmwasm_std::testing::{mock_dependencies, mock_env, message_info};
+
+    #[test]
+    fn nonzero_reward_cap_is_rejected_before_creation() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        let sender = deps.api.addr_make("deployer");
+        let msg = InstantiateMsg {
+            denom: "ngonka".into(), vault_code_id: 1, vesting_epochs: 180,
+            keeper_bps: 0, keeper_cap: Uint128::one(), min_payout: Uint128::new(1_000_000_000),
+            fee_address: sender.to_string(), fee_bps: PROTOCOL_FEE_BPS, fee_min: PROTOCOL_FEE_MIN,
+        };
+        assert_eq!(instantiate(deps.as_mut(), env, message_info(&sender, &[]), msg).unwrap_err(),
+            ContractError::InvalidConfig("distribution rewards are disabled".into()));
+    }
 }

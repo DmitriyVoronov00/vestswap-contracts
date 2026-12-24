@@ -9,18 +9,20 @@ pub struct Config {
     pub vault_code_id: u64,
     /// How many epochs the network spreads a reward's vesting over (mainnet: 180).
     pub vesting_epochs: u64,
-    /// Reward for calling Distribute, basis points of the delivered amount. 0 — off.
+    /// Retained for query compatibility; always zero. Distribution pays no reward.
     pub keeper_bps: u16,
-    /// Cap on the reward for one delivery to one recipient.
+    /// Retained for query compatibility; always zero.
     pub keeper_cap: Uint128,
     /// Distribute does not deliver amounts below this (they keep accruing).
     pub min_payout: Uint128,
-    /// Recipient of the market fee on every purchase.
+    /// Immutable recipient of the mandatory protocol fee.
     pub fee_address: Addr,
-    /// Market fee on top of the price, basis points (50 = 0.5%).
+    /// Fixed protocol fee: 10 bps (0.1%) on top of the miner price.
     pub fee_bps: u16,
-    /// Smallest fee per purchase.
+    /// Fixed protocol minimum: 100,000,000 ngonka (0.1 GNK).
     pub fee_min: Uint128,
+    /// Capability marker for clients; optional purchase fee can be at most 290 bps.
+    pub interface_fee_max_bps: u16,
 }
 
 #[cw_serde]
@@ -62,7 +64,7 @@ pub struct Position {
     pub acc: Uint256,
     pub pending: Uint128,
     pub recipient: Addr,
-    /// Whether delivery through Distribute is allowed (with a reward to the caller).
+    /// Whether delivery through Distribute is allowed (no deductions).
     pub auto: bool,
     pub paid: Uint128,
     pub received: Uint128,

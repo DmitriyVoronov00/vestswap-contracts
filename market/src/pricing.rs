@@ -36,11 +36,6 @@ pub fn fee(price: Uint128, bps: u16, min: Uint128) -> Uint128 {
     price.multiply_ratio(bps as u128, 10_000u128).max(min)
 }
 
-/// Delivery reward: a share of the delivered amount, with a cap.
-pub fn keeper_reward(amount: Uint128, bps: u16, cap: Uint128) -> Uint128 {
-    amount.multiply_ratio(bps as u128, 10_000u128).min(cap)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,15 +65,20 @@ mod tests {
     }
 
     #[test]
-    fn fee_and_keeper() {
+    fn protocol_minimum_and_independent_interface_rounding() {
+        assert_eq!(fee(Uint128::new(10 * GNK), 10, Uint128::new(GNK / 10)) + fee(Uint128::new(10 * GNK), 40, Uint128::zero()), Uint128::new(140_000_000));
+        assert_eq!(fee(Uint128::new(1000 * GNK), 10, Uint128::new(GNK / 10)) + fee(Uint128::new(1000 * GNK), 40, Uint128::zero()), Uint128::new(5 * GNK));
+        // Separate rounding differs from flooring a combined rate.
+        assert_eq!(fee(Uint128::new(999), 10, Uint128::zero()) + fee(Uint128::new(999), 40, Uint128::zero()), Uint128::new(3));
+    }
+
+    #[test]
+    fn market_fee() {
         assert_eq!(fee(Uint128::new(909_500_000_000), 100, Uint128::zero()), Uint128::new(9_095_000_000));
         // 0.5%, but at least 1 GNK: 5 GNK on 1000 GNK, the 1 GNK minimum on 100 GNK.
         assert_eq!(fee(Uint128::new(1000 * GNK), 50, Uint128::new(GNK)), Uint128::new(5 * GNK));
         assert_eq!(fee(Uint128::new(200 * GNK), 50, Uint128::new(GNK)), Uint128::new(GNK));
         assert_eq!(fee(Uint128::new(100 * GNK), 50, Uint128::new(GNK)), Uint128::new(GNK));
         assert_eq!(fee(Uint128::new(100 * GNK), 0, Uint128::zero()), Uint128::zero());
-        assert_eq!(keeper_reward(Uint128::new(10 * GNK), 10, Uint128::new(GNK)), Uint128::new(10_000_000));
-        assert_eq!(keeper_reward(Uint128::new(5000 * GNK), 10, Uint128::new(GNK)), Uint128::new(GNK));
-        assert_eq!(keeper_reward(Uint128::new(10 * GNK), 0, Uint128::new(GNK)), Uint128::zero());
     }
 }

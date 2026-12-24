@@ -9,12 +9,13 @@ pub struct InstantiateMsg {
     pub denom: String,
     pub vault_code_id: u64,
     pub vesting_epochs: u64,
+    /// Must be zero: automatic distribution has no reward.
     pub keeper_bps: u16,
+    /// Must be zero; retained for message compatibility.
     pub keeper_cap: Uint128,
     pub min_payout: Uint128,
-    /// Market fee on every purchase: `fee_bps` of the price, but at least `fee_min`.
-    /// Charged on top of the price and sent to `fee_address`. The rate is capped in the
-    /// contract at 300 bps (3%). To run the market without a fee, set `fee_bps` and `fee_min` to zero.
+    /// Immutable protocol fee recipient. The rate must be 10 bps (0.1%) and
+    /// the minimum must be 100,000,000 ngonka (0.1 GNK). No admin can change them.
     pub fee_address: String,
     pub fee_bps: u16,
     pub fee_min: Uint128,
@@ -34,7 +35,8 @@ pub enum ExecuteMsg {
     SetForSale { slot_id: u64, for_sale: bool },
     /// Buy `shares` of a slot (1,000,000 = the whole slot). Payment goes to the miner at once.
     /// At least 1000 shares (0.1%), unless it is the whole unsold remainder.
-    /// The market fee from Config is charged on top (a share of the price, with a minimum).
+    /// The fixed protocol fee and optional interface fee are charged on top.
+    /// The interface chooses its recipient and up to 290 bps (2.9%); total rate <= 3%.
     /// `max_price` is the most the buyer agrees to pay, fee included.
     /// The slot's miner cannot buy from themselves: the unsold part is already theirs (WithdrawUnsold).
     Buy {
@@ -42,6 +44,7 @@ pub enum ExecuteMsg {
         shares: u32,
         max_price: Uint128,
         recipient: Option<String>,
+        interface_fee: Option<InterfaceFee>,
     },
     /// The buyer changes the delivery address and/or switches off delivery through Distribute.
     SetDelivery { slot_id: u64, recipient: Option<String>, auto: Option<bool> },
@@ -50,8 +53,8 @@ pub enum ExecuteMsg {
     /// The miner withdraws unlocks of the unsold remainder to their wallet. Also works for a
     /// slot they never opened or removed from sale. No fees and no discount.
     WithdrawUnsold { slot_id: u64 },
-    /// Send accrued unlocks to the slot's buyers. Anyone can call it; the caller gets a
-    /// reward out of the delivered amounts (see Config).
+    /// Send accrued unlocks in full to the slot's buyers. Anyone can call it;
+    /// the caller pays network gas and receives no reward.
     /// If a transfer to a recipient fails, their automatic delivery is off until SetDelivery.
     Distribute { slot_id: u64, start_after: Option<String>, limit: Option<u32> },
 }
@@ -68,7 +71,7 @@ pub enum QueryMsg {
     #[returns(Vec<PositionResponse>)]
     Positions { holder: String, start_after: Option<u64>, limit: Option<u32> },
     #[returns(QuoteResponse)]
-    Quote { slot_id: u64, shares: u32 },
+    Quote { slot_id: u64, shares: u32, interface_fee: Option<InterfaceFee> },
     /// The vault address the slot (miner, epoch) will get — known in advance.
     #[returns(String)]
     VaultAddress { miner: String, epoch: u64 },
@@ -100,9 +103,18 @@ pub struct PositionResponse {
 }
 
 #[cw_serde]
+pub struct InterfaceFee {
+    pub recipient: String,
+    pub bps: u16,
+}
+
+#[cw_serde]
 pub struct QuoteResponse {
     pub price: Uint128,
+    /// Sum of both fees, retained for trade history compatibility.
     pub fee: Uint128,
+    pub protocol_fee: Uint128,
+    pub interface_fee: Uint128,
     pub total: Uint128,
     pub locked: Uint128,
     pub remaining_epochs: u64,

@@ -21,7 +21,7 @@ use gnk_slot_market::contract::{execute, instantiate, query, reply, MIN_BUY_SHAR
 use cosmwasm_schema::serde::de::DeserializeOwned;
 use gnk_slot_market::error::ContractError;
 use gnk_slot_market::msg::{
-    ExecuteMsg, InstantiateMsg, PositionResponse, QueryMsg, QuoteResponse, SlotResponse,
+    ExecuteMsg, InstantiateMsg, InterfaceFee, PositionResponse, QueryMsg, QuoteResponse, SlotResponse,
 };
 use prost::Message;
 
@@ -226,19 +226,19 @@ struct World {
 }
 
 impl World {
-    /// Market with launch parameters: 0.1% reward, 0.05 GNK cap, 1 GNK threshold.
-    /// The market fee is off here so the scenarios count the price only; separate tests cover it.
+    /// Market with no delivery reward and a 1 GNK threshold.
+    /// All markets use the mandatory protocol fee.
     fn new() -> Self {
-        Self::with_keeper(10)
+        Self::with_keeper(0)
     }
 
     fn with_keeper(keeper_bps: u16) -> Self {
-        Self::build(keeper_bps, 0, 0).unwrap()
+        Self::build(keeper_bps, 10, GNK / 10).unwrap()
     }
 
-    /// Market with the launch fee: 0.5% of the price, but at least 1 GNK.
+    /// Market with the mandatory protocol fee: 0.1%, minimum 0.1 GNK.
     fn with_launch_fee() -> Self {
-        Self::build(10, 50, GNK).unwrap()
+        Self::build(0, 10, GNK / 10).unwrap()
     }
 
     fn build(keeper_bps: u16, fee_bps: u16, fee_min: u128) -> AnyResult<Self> {
@@ -270,7 +270,7 @@ impl World {
                     vault_code_id: vault_code,
                     vesting_epochs: VESTING,
                     keeper_bps,
-                    keeper_cap: Uint128::new(GNK / 20),
+                    keeper_cap: Uint128::zero(),
                     min_payout: Uint128::new(GNK),
                     fee_address: fee_wallet.to_string(),
                     fee_bps,
@@ -387,7 +387,7 @@ impl World {
     }
 
     fn buy(&mut self, who: &Addr, slot_id: u64, shares: u32, max_price: u128) -> AnyResult<()> {
-        let msg = ExecuteMsg::Buy { slot_id, shares, max_price: Uint128::new(max_price), recipient: None };
+        let msg = ExecuteMsg::Buy { slot_id, shares, max_price: Uint128::new(max_price), recipient: None, interface_fee: None };
         self.exec(who, msg, max_price)
     }
 }
@@ -425,7 +425,7 @@ fn quote_is_refused_for_a_slot_that_is_not_on_sale() {
     let quote = |w: &World, shares: u32| -> Result<QuoteResponse, String> {
         w.app
             .wrap()
-            .query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares })
+            .query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares, interface_fee: None })
             .map_err(|e| e.to_string())
     };
     // Not opened yet: no price, not a price of zero.
@@ -456,7 +456,7 @@ fn quote_refuses_what_buy_would_refuse_as_too_small() {
     let quote = |w: &World, shares: u32| -> Result<QuoteResponse, String> {
         w.app
             .wrap()
-            .query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares })
+            .query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares, interface_fee: None })
             .map_err(|e| e.to_string())
     };
     // Below 0.1% of the slot and not the whole remainder: no price, exactly as in Buy.
@@ -527,21 +527,21 @@ fn buy_pays_the_miner_at_once_and_takes_the_market_fee_on_top() {
     let quote: QuoteResponse = w
         .app
         .wrap()
-        .query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares: 250_000 })
+        .query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares: 250_000, interface_fee: None })
         .unwrap();
     assert_eq!(quote.price.u128(), 227_375_000_000);
-    // 0.5% of 227.375 GNK is above the 1 GNK minimum.
-    assert_eq!(quote.fee.u128(), 1_136_875_000);
-    assert_eq!(quote.total.u128(), 228_511_875_000);
+    // 0.1% of 227.375 GNK is above the 0.1 GNK minimum.
+    assert_eq!(quote.fee.u128(), 227_375_000);
+    assert_eq!(quote.total.u128(), 227_602_375_000);
     // The buyer sent more than needed: the excess is returned.
     w.buy(&buyer, id, 250_000, 300 * GNK).unwrap();
     assert_eq!(w.balance(&w.miner), 227_375_000_000);
-    assert_eq!(w.balance(&w.fee_wallet), 1_136_875_000);
-    assert_eq!(w.balance(&buyer), 10_000 * GNK - 228_511_875_000);
+    assert_eq!(w.balance(&w.fee_wallet), 227_375_000);
+    assert_eq!(w.balance(&buyer), 10_000 * GNK - 227_602_375_000);
     assert_eq!(w.balance(&w.market), 0);
     let slot = w.slot(id).slot;
     assert_eq!((slot.sold_shares, slot.holders, slot.proceeds.u128()), (250_000, 1, 227_375_000_000));
-    assert_eq!(w.position(&buyer, id).position.paid.u128(), 228_511_875_000);
+    assert_eq!(w.position(&buyer, id).position.paid.u128(), 227_602_375_000);
 }
 
 #[test]
@@ -549,29 +549,31 @@ fn small_purchase_pays_the_minimum_market_fee_and_max_price_covers_it() {
     let mut w = World::with_launch_fee();
     let id = w.open_slot();
     let buyer = w.buyer.clone();
-    // 1% of the slot costs 9.095 GNK; 0.5% of that is under 1 GNK, so the fee is 1 GNK.
+    // The protocol minimum applies to this small purchase.
     let quote: QuoteResponse =
-        w.app.wrap().query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares: 10_000 }).unwrap();
-    assert_eq!((quote.price.u128(), quote.fee.u128(), quote.total.u128()), (9_095_000_000, GNK, 10_095_000_000));
+        w.app.wrap().query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares: 10_000, interface_fee: None }).unwrap();
+    assert_eq!((quote.price.u128(), quote.fee.u128(), quote.total.u128()), (9_095_000_000, GNK / 10, 9_195_000_000));
     // A buyer who agreed only to the price without the fee loses nothing: the trade is rejected.
     let err = w.buy(&buyer, id, 10_000, 9_095_000_000).unwrap_err().downcast::<ContractError>().unwrap();
     assert_eq!(
         err,
-        ContractError::PriceAboveMax { total: Uint128::new(10_095_000_000), max_price: Uint128::new(9_095_000_000) }
+        ContractError::PriceAboveMax { total: Uint128::new(9_195_000_000), max_price: Uint128::new(9_095_000_000) }
     );
     assert_eq!(w.balance(&buyer), 10_000 * GNK);
-    w.buy(&buyer, id, 10_000, 10_095_000_000).unwrap();
+    w.buy(&buyer, id, 10_000, 9_195_000_000).unwrap();
     assert_eq!(w.balance(&w.miner), 9_095_000_000);
-    assert_eq!(w.balance(&w.fee_wallet), GNK);
-    assert_eq!(w.balance(&buyer), 10_000 * GNK - 10_095_000_000);
+    assert_eq!(w.balance(&w.fee_wallet), GNK / 10);
+    assert_eq!(w.balance(&buyer), 10_000 * GNK - 9_195_000_000);
     assert_eq!(w.balance(&w.market), 0);
 }
 
 #[test]
-fn market_fee_share_is_capped_at_three_percent_when_the_market_is_created() {
-    assert!(World::build(10, 300, GNK).is_ok());
-    let err = World::build(10, 301, GNK).err().unwrap().downcast::<ContractError>().unwrap();
-    assert_eq!(err, ContractError::InvalidConfig("fee_bps above 300".into()));
+fn protocol_fee_cannot_be_changed_at_creation() {
+    assert!(World::build(0, 10, GNK / 10).is_ok());
+    for (bps, minimum) in [(0, 0), (50, GNK / 10), (10, GNK)] {
+        let err = World::build(0, bps, minimum).err().unwrap().downcast::<ContractError>().unwrap();
+        assert_eq!(err, ContractError::InvalidConfig("protocol fee must be 10 bps with a 100000000 ngonka minimum".into()));
+    }
 }
 
 #[test]
@@ -579,7 +581,7 @@ fn buy_event_carries_everything_the_trade_history_needs() {
     let mut w = World::with_launch_fee();
     let id = w.open_slot();
     let (buyer, market) = (w.buyer.clone(), w.market.clone());
-    let msg = ExecuteMsg::Buy { slot_id: id, shares: 250_000, max_price: Uint128::new(300 * GNK), recipient: None };
+    let msg = ExecuteMsg::Buy { slot_id: id, shares: 250_000, max_price: Uint128::new(300 * GNK), recipient: None, interface_fee: None };
     let res = w.app.execute_contract(buyer.clone(), market, &msg, &coins(300 * GNK, DENOM)).unwrap();
     let event = res
         .events
@@ -590,7 +592,9 @@ fn buy_event_carries_everything_the_trade_history_needs() {
     assert_eq!(get("slot_id"), id.to_string());
     assert_eq!(get("shares"), "250000");
     assert_eq!(get("price"), "227375000000");
-    assert_eq!(get("fee"), "1136875000");
+    assert_eq!(get("fee"), "227375000");
+    assert_eq!(get("protocol_fee"), "227375000");
+    assert_eq!(get("interface_fee"), "0");
     assert_eq!(get("buyer"), buyer.to_string());
     assert_eq!(get("miner"), w.miner.to_string());
     assert_eq!(get("epoch"), (START_EPOCH + 1).to_string());
@@ -613,7 +617,7 @@ fn buy_is_rejected_above_max_price_or_free_shares() {
     assert_eq!(err(w.buy(&buyer, id, 400_001, 1000 * GNK)), ContractError::NotEnoughShares);
     w.exec(&miner, ExecuteMsg::SetForSale { slot_id: id, for_sale: false }, 0).unwrap();
     assert_eq!(err(w.buy(&buyer, id, 100_000, 1000 * GNK)), ContractError::NotForSale);
-    assert_eq!(w.balance(&buyer), 10_000 * GNK - w.balance(&miner));
+    assert_eq!(w.balance(&buyer), 10_000 * GNK - w.balance(&miner) - w.balance(&w.fee_wallet));
 }
 
 #[test]
@@ -627,16 +631,16 @@ fn only_the_miner_manages_the_slot_and_sold_shares_keep_their_price() {
     w.buy(&buyer, id, 250_000, 300 * GNK).unwrap();
     w.exec(&miner, ExecuteMsg::SetRate { slot_id: id, rate_ppm: 2000 }, 0).unwrap();
     // The share already bought was paid for at the old rate; the new price applies to the remainder only.
-    assert_eq!(w.position(&buyer, id).position.paid.u128(), 227_375_000_000);
+    assert_eq!(w.position(&buyer, id).position.paid.u128(), 227_602_375_000);
     // 250 GNK × (1 − 0,2 % × 181 / 2) = 204,75 GNK
     w.buy(&other, id, 250_000, 300 * GNK).unwrap();
-    assert_eq!(w.position(&other, id).position.paid.u128(), 204_750_000_000);
+    assert_eq!(w.position(&other, id).position.paid.u128(), 204_954_750_000);
 }
 
 // ───────────────────────── unlocks and distribution ─────────────────────────
 
 #[test]
-fn distribute_delivers_minus_keeper_reward_and_miner_keeps_the_unsold_part() {
+fn distribute_delivers_in_full_and_miner_keeps_the_unsold_part() {
     let mut w = World::new();
     let id = w.open_slot();
     let (buyer, miner, keeper) = (w.buyer.clone(), w.miner.clone(), w.keeper.clone());
@@ -646,13 +650,13 @@ fn distribute_delivers_minus_keeper_reward_and_miner_keeps_the_unsold_part() {
     // The epoch unlocked 1000 / 180 = 5.555555555 GNK plus the division remainder of 100 ngonka; a quarter goes to the buyer.
     assert_eq!(w.position(&buyer, id).claimable.u128(), 1_388_888_913);
     w.exec(&keeper, ExecuteMsg::Distribute { slot_id: id, start_after: None, limit: None }, 0).unwrap();
-    // The caller gets 0.1% of the delivered amount.
-    assert_eq!(w.balance(&keeper), 1_388_888);
-    assert_eq!(w.balance(&buyer) - buyer_before, 1_388_888_913 - 1_388_888);
+    // The caller receives no reward.
+    assert_eq!(w.balance(&keeper), 0);
+    assert_eq!(w.balance(&buyer) - buyer_before, 1_388_888_913);
     assert_eq!(w.position(&buyer, id).claimable.u128(), 0);
     // A second call in the same epoch earns nothing.
     w.exec(&keeper, ExecuteMsg::Distribute { slot_id: id, start_after: None, limit: None }, 0).unwrap();
-    assert_eq!(w.balance(&keeper), 1_388_888);
+    assert_eq!(w.balance(&keeper), 0);
     // The miner collects the unsold three quarters of the unlock.
     assert_eq!(w.slot(id).miner_claimable.u128(), 4_166_666_741);
     w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0).unwrap();
@@ -696,8 +700,8 @@ fn delivery_can_be_turned_off_and_redirected() {
 }
 
 #[test]
-fn keeper_reward_is_capped_and_can_be_switched_off() {
-    // Cap: 0.1% of 600 GNK would be 0.6 GNK, but one delivery pays at most 0.05 GNK.
+fn distribution_never_rewards_the_caller_even_for_large_payouts() {
+    // A large payout still goes entirely to its owner.
     let mut w = World::new();
     let id = w.connect(START_EPOCH + 1, 1000);
     w.next_epoch();
@@ -711,8 +715,10 @@ fn keeper_reward_is_capped_and_can_be_switched_off() {
         w.next_epoch();
     }
     assert_eq!(w.position(&buyer, id).claimable.u128(), 600 * GNK);
+    let before = w.balance(&buyer);
     w.exec(&keeper, ExecuteMsg::Distribute { slot_id: id, start_after: None, limit: None }, 0).unwrap();
-    assert_eq!(w.balance(&keeper), GNK / 20);
+    assert_eq!(w.balance(&keeper), 0);
+    assert_eq!(w.balance(&buyer) - before, 600 * GNK);
 
     // Reward 0: the caller gets nothing, the buyer gets everything.
     let mut w = World::with_keeper(0);
@@ -745,9 +751,9 @@ fn whole_vesting_reaches_its_owners_and_the_vault_ends_empty() {
     assert_eq!(paid_out + dust, 1000 * GNK);
     // Only rounding dust is left in the vault.
     assert!(dust < 1000, "dust {dust}");
-    // The buyer received their 40% less the delivery reward (at most 0.1%).
+    // The buyer received their full 40%, apart from rounding dust.
     let got = w.balance(&buyer) - buyer_before;
-    assert!(got <= 400 * GNK && got >= 400 * GNK * 999 / 1000 - 1000, "buyer got {got}");
+    assert!(got <= 400 * GNK && got >= 400 * GNK - 1000, "buyer got {got}");
 }
 
 #[test]
@@ -903,7 +909,7 @@ fn reward_arriving_into_a_long_untouched_open_slot_gets_the_right_term() {
     // Quote and Buy use that same term.
     let buyer = w.buyer.clone();
     let quote: QuoteResponse =
-        w.app.wrap().query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares: 1_000_000 }).unwrap();
+        w.app.wrap().query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares: 1_000_000, interface_fee: None }).unwrap();
     assert_eq!(quote.remaining_epochs, 149);
     let before = w.balance(&miner);
     w.buy(&buyer, id, 1_000_000, quote.total.u128()).unwrap();
@@ -951,9 +957,9 @@ fn one_unpayable_recipient_does_not_block_delivery_to_the_others() {
     let buyer_before = w.balance(&buyer);
     w.next_epoch();
     w.distribute(id);
-    // The first one was paid; the caller is rewarded only for the delivery that succeeded.
-    assert_eq!(w.balance(&buyer) - buyer_before, 1_388_888_913 - 1_388_888);
-    assert_eq!(w.balance(&w.keeper), 1_388_888);
+    // The first one was paid in full; the caller receives no reward.
+    assert_eq!(w.balance(&buyer) - buyer_before, 1_388_888_913);
+    assert_eq!(w.balance(&w.keeper), 0);
     // The second buyer's coins remain theirs in full.
     let stuck = w.position(&other, id);
     assert_eq!((stuck.claimable.u128(), stuck.position.received.u128()), (1_388_888_913, 0));
@@ -964,13 +970,13 @@ fn one_unpayable_recipient_does_not_block_delivery_to_the_others() {
     w.next_epoch();
     w.distribute(id);
     assert_eq!(w.position(&other, id).claimable.u128(), 1_388_888_913 + 1_388_888_888);
-    assert_eq!(w.balance(&w.keeper), 2 * 1_388_888);
+    assert_eq!(w.balance(&w.keeper), 0);
     // The buyer sets a working address and switches delivery back on themselves.
     let msg = ExecuteMsg::SetDelivery { slot_id: id, recipient: Some(other.to_string()), auto: Some(true) };
     w.exec(&other, msg, 0).unwrap();
     let before = w.balance(&other);
     w.distribute(id);
-    assert_eq!(w.balance(&other) - before, 2_777_777_801 - 2_777_777);
+    assert_eq!(w.balance(&other) - before, 2_777_777_801);
     assert!(w.position(&other, id).position.auto);
 }
 
@@ -1021,6 +1027,7 @@ fn delivery_address_cannot_be_the_market_or_the_vault() {
             shares: 250_000,
             max_price: Uint128::new(300 * GNK),
             recipient: Some(bad.to_string()),
+            interface_fee: None,
         };
         assert_eq!(w.fail(&buyer, msg, 300 * GNK), ContractError::BadRecipient);
     }
@@ -1056,8 +1063,94 @@ fn buyer_never_pays_for_vesting_that_arrived_after_the_first_sale() {
     w.add_vesting(&vault, 9000 * GNK);
     // Price and volume of the remainder are computed from the same 1000 GNK as at the first sale.
     let quote: QuoteResponse =
-        w.app.wrap().query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares: 250_000 }).unwrap();
+        w.app.wrap().query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares: 250_000, interface_fee: None }).unwrap();
     assert_eq!((quote.locked.u128(), quote.price.u128()), (1000 * GNK, 227_375_000_000));
     w.buy(&other, id, 250_000, 300 * GNK).unwrap();
-    assert_eq!(w.position(&other, id).position.paid.u128(), 227_375_000_000);
+    assert_eq!(w.position(&other, id).position.paid.u128(), 227_602_375_000);
+}
+
+#[test]
+fn nonzero_distribution_reward_is_rejected_at_creation() {
+    let err = World::build(1, 0, 0).err().unwrap().downcast::<ContractError>().unwrap();
+    assert_eq!(err, ContractError::InvalidConfig("distribution rewards are disabled".into()));
+}
+
+#[test]
+fn interface_fee_is_optional_and_cannot_redirect_the_protocol_part() {
+    let mut w = World::new();
+    let id = w.open_slot();
+    let buyer = w.buyer.clone();
+    let chosen = InterfaceFee { recipient: w.other.to_string(), bps: 40 };
+    let quote: QuoteResponse = w.app.wrap().query_wasm_smart(&w.market,
+        &QueryMsg::Quote { slot_id: id, shares: 250_000, interface_fee: Some(chosen.clone()) }).unwrap();
+    assert_eq!(quote.protocol_fee.u128(), 227_375_000);
+    assert_eq!(quote.interface_fee.u128(), 909_500_000);
+    assert_eq!(quote.fee.u128(), 1_136_875_000);
+    assert_eq!(quote.total.u128(), 228_511_875_000);
+    let before = w.balance(&w.other);
+    let msg = ExecuteMsg::Buy { slot_id: id, shares: 250_000, max_price: quote.total, recipient: None, interface_fee: Some(chosen) };
+    w.exec(&buyer, msg, quote.total.u128() + GNK).unwrap();
+    assert_eq!(w.balance(&w.fee_wallet), 227_375_000);
+    assert_eq!(w.balance(&w.other) - before, 909_500_000);
+    assert_eq!(w.balance(&w.market), 0);
+    assert_eq!(w.balance(&buyer), 10_000 * GNK - quote.total.u128());
+}
+
+#[test]
+fn vest_swap_same_recipient_and_small_purchase_minimum_add_both_parts() {
+    let mut w = World::new();
+    let id = w.open_slot();
+    let chosen = InterfaceFee { recipient: w.fee_wallet.to_string(), bps: 40 };
+    let quote: QuoteResponse = w.app.wrap().query_wasm_smart(&w.market,
+        &QueryMsg::Quote { slot_id: id, shares: 10_000, interface_fee: Some(chosen.clone()) }).unwrap();
+    assert_eq!((quote.protocol_fee.u128(), quote.interface_fee.u128(), quote.total.u128()),
+        (100_000_000, 36_380_000, 9_231_380_000));
+    let buyer = w.buyer.clone();
+    let msg = ExecuteMsg::Buy { slot_id: id, shares: 10_000, max_price: quote.total, recipient: None, interface_fee: Some(chosen) };
+    w.exec(&buyer, msg, quote.total.u128()).unwrap();
+    assert_eq!(w.balance(&w.fee_wallet), 136_380_000);
+}
+
+#[test]
+fn interface_rate_cap_and_recipient_are_identical_for_quote_and_buy() {
+    let mut w = World::new();
+    let id = w.open_slot();
+    let buyer = w.buyer.clone();
+    for chosen in [
+        InterfaceFee { recipient: w.other.to_string(), bps: 291 },
+        InterfaceFee { recipient: w.market.to_string(), bps: 40 },
+        InterfaceFee { recipient: w.slot(id).slot.vault.to_string(), bps: 40 },
+        InterfaceFee { recipient: "invalid".into(), bps: 40 },
+    ] {
+        let q: Result<QuoteResponse, _> = w.app.wrap().query_wasm_smart(&w.market,
+            &QueryMsg::Quote { slot_id: id, shares: 250_000, interface_fee: Some(chosen.clone()) });
+        assert!(q.is_err());
+        let msg = ExecuteMsg::Buy { slot_id: id, shares: 250_000, max_price: Uint128::new(300 * GNK), recipient: None, interface_fee: Some(chosen) };
+        assert!(w.exec(&buyer, msg, 300 * GNK).is_err());
+        assert_eq!(w.slot(id).slot.sold_shares, 0);
+        assert_eq!(w.balance(&buyer), 10_000 * GNK);
+    }
+    let q: QuoteResponse = w.app.wrap().query_wasm_smart(&w.market,
+        &QueryMsg::Quote { slot_id: id, shares: 250_000,
+            interface_fee: Some(InterfaceFee { recipient: w.other.to_string(), bps: 290 }) }).unwrap();
+    assert_eq!(q.fee.u128(), 6_821_250_000);
+    let msg = ExecuteMsg::Buy { slot_id: id, shares: 250_000, max_price: q.total,
+        recipient: None, interface_fee: Some(InterfaceFee { recipient: w.other.to_string(), bps: 290 }) };
+    w.exec(&buyer, msg, q.total.u128()).unwrap();
+}
+
+#[test]
+fn interface_fee_is_protected_by_max_price_and_failed_payment_rolls_back() {
+    let mut w = World::new();
+    let id = w.open_slot();
+    let buyer = w.buyer.clone();
+    let chosen = InterfaceFee { recipient: w.blocked.to_string(), bps: 40 };
+    let mut msg = ExecuteMsg::Buy { slot_id: id, shares: 250_000, max_price: Uint128::new(227_602_375_000), recipient: None, interface_fee: Some(chosen) };
+    assert!(matches!(w.fail(&buyer, msg.clone(), 300 * GNK), ContractError::PriceAboveMax { .. }));
+    if let ExecuteMsg::Buy { ref mut max_price, .. } = msg { *max_price = Uint128::new(300 * GNK); }
+    assert!(w.exec(&buyer, msg, 300 * GNK).is_err());
+    assert_eq!(w.slot(id).slot.sold_shares, 0);
+    assert_eq!(w.balance(&w.fee_wallet), 0);
+    assert_eq!(w.balance(&w.miner), 0);
+    assert_eq!(w.balance(&buyer), 10_000 * GNK);
 }
