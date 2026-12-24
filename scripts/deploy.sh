@@ -81,7 +81,7 @@ INIT=$(jq -nc --arg denom "$DENOM" --argjson vault "$VAULT_CODE" --argjson epoch
   --arg fee_address "$FEE_ADDRESS" --argjson fee_bps "$FEE_BPS" --arg fee_min "$FEE_MIN" \
   '{denom: $denom, vault_code_id: $vault, vesting_epochs: $epochs, keeper_bps: $bps, keeper_cap: $cap, min_payout: $min,
     fee_address: $fee_address, fee_bps: $fee_bps, fee_min: $fee_min}')
-HASH=$("$BIN" tx wasm instantiate "$MARKET_CODE" "$INIT" --label "vestswap-market" --no-admin "${TX_FLAGS[@]}" | jq -r .txhash)
+HASH=$("$BIN" tx wasm instantiate "$MARKET_CODE" "$INIT" --label "vestswap-market-v2" --no-admin "${TX_FLAGS[@]}" | jq -r .txhash)
 MARKET=$(wait_tx "$HASH" | attr instantiate _contract_address)
 
 echo
