@@ -38,6 +38,12 @@ pub enum ExecuteMsg {
     /// The fixed protocol fee and optional interface fee are charged on top.
     /// The interface chooses its recipient and up to 290 bps (2.9%); total rate <= 3%.
     /// `max_price` is the most the buyer agrees to pay, fee included.
+    /// `min_rate_ppm` is the lowest per-epoch discount rate the buyer accepts and
+    /// `min_nominal` the fewest locked coins the purchased share must stand for. Together the
+    /// three limits pin the trade to what the buyer saw: the miner can change the rate and
+    /// anyone can send coins to the vault (which shrinks the sellable base) right before the
+    /// purchase executes, and then the purchase is rejected instead of settling on worse terms.
+    /// Both are optional; take them from `Quote`.
     /// The slot's miner cannot buy from themselves: the unsold part is already theirs (WithdrawUnsold).
     Buy {
         slot_id: u64,
@@ -45,6 +51,8 @@ pub enum ExecuteMsg {
         max_price: Uint128,
         recipient: Option<String>,
         interface_fee: Option<InterfaceFee>,
+        min_rate_ppm: Option<u32>,
+        min_nominal: Option<Uint128>,
     },
     /// The buyer changes the delivery address and/or switches off delivery through Distribute.
     SetDelivery { slot_id: u64, recipient: Option<String>, auto: Option<bool> },
@@ -118,4 +126,8 @@ pub struct QuoteResponse {
     pub total: Uint128,
     pub locked: Uint128,
     pub remaining_epochs: u64,
+    /// Locked coins the quoted share stands for now: pass it as `Buy.min_nominal`.
+    pub nominal: Uint128,
+    /// The slot's current rate: pass it as `Buy.min_rate_ppm`.
+    pub rate_ppm: u32,
 }

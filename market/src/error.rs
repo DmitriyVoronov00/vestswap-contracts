@@ -37,6 +37,10 @@ pub enum ContractError {
     NotEnoughShares,
     #[error("price {total} is above max_price {max_price}")]
     PriceAboveMax { total: Uint128, max_price: Uint128 },
+    #[error("rate {rate_ppm} ppm is below min_rate_ppm {min_rate_ppm}")]
+    RateBelowMin { rate_ppm: u32, min_rate_ppm: u32 },
+    #[error("nominal {nominal} is below min_nominal {min_nominal}")]
+    NominalBelowMin { nominal: Uint128, min_nominal: Uint128 },
     #[error("send exactly one coin of the market denom, at least {need}")]
     InsufficientFunds { need: Uint128 },
     #[error("no position in this slot")]

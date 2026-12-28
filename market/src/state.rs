@@ -23,6 +23,9 @@ pub struct Config {
     pub fee_min: Uint128,
     /// Capability marker for clients; optional purchase fee can be at most 290 bps.
     pub interface_fee_max_bps: u16,
+    /// Capability marker for clients; always true. `Buy` accepts `min_rate_ppm` and
+    /// `min_nominal`, and `Quote` returns the values to pass in them.
+    pub buy_guards: bool,
 }
 
 #[cw_serde]

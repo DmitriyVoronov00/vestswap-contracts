@@ -14,6 +14,10 @@ not changed by a website update: build and deploy a new market, verify its `Conf
 checksum, then connect the site to the new address. Existing slots and positions remain
 on their original market and must still be claimed there. This source also adds two-tier purchase fees. The site detects the new capability
 from `Config.interface_fee_max_bps`; it keeps legacy markets on their original single fee.
+This source also adds the buyer limits `min_rate_ppm` and `min_nominal` to `Buy`. Markets
+that accept them answer `Config.buy_guards = true`; earlier markets reject the unknown
+fields, so clients must send them only where the marker is present. The vault contract is
+unchanged, so an already stored vault code can be reused for the new market.
 
 ## Two-tier fee examples
 
@@ -28,10 +32,11 @@ Both parts use the miner price, not the total payment. For VestSwap (10 + 40 bps
 Example message (replace the recipient with a valid receiving wallet):
 
 ```json
-{"buy":{"slot_id":1,"shares":1000,"max_price":"10140000000","recipient":null,"interface_fee":{"recipient":"<interface-wallet>","bps":40}}}
+{"buy":{"slot_id":1,"shares":1000,"max_price":"10140000000","recipient":null,"interface_fee":{"recipient":"<interface-wallet>","bps":40},"min_rate_ppm":1000,"min_nominal":"11000000000"}}
 ```
 
-The example max_price is only illustrative; quote the actual slot and share first.
+The example values are only illustrative; quote the actual slot and share first and pass
+`total`, `rate_ppm` and `nominal` from the answer.
 Third-party interfaces can use the same deployed market without deploying their own,
 while the mandatory protocol fee still goes to that market's immutable fee_address.
 There is no UpdateConfig, migration entry point, owner, pause or distribution reward.
@@ -47,7 +52,8 @@ cargo test
   messages, with the Gonka chain simulated (epochs, vesting and reward recipients answer the
   same gRPC queries). Covered: connecting future epochs only, opening a slot only by its miner
   and only after the reward arrives, payment to the miner and the market fee (a share of the
-  price and a minimum per purchase), `max_price`, the 3% fee rate cap, the minimum purchase,
+  price and a minimum per purchase), `max_price`, `min_rate_ppm` and `min_nominal` (including
+  coins sent to the vault followed by a lowered rate), the 3% fee rate cap, the minimum purchase,
   full distribution without a caller reward, the delivery threshold, free `Claim`, switching
   delivery off, withdrawing the unsold part, vault protection, and that over 180 epochs all
   vesting reaches the share owners.
@@ -66,9 +72,23 @@ What the contract guarantees and how it is tested (`market/tests/market.rs`, "se
   sale and the term is recomputed by volume.
 - **Late arrivals do not delay buyers.** Unlocks are attributed to the sold base of the slot
   first; payouts can only speed up.
-- **Sending coins to a vault breaks nothing.** The term, the discount and the total owed to
-  buyers do not change; the coins themselves end up with the miner.
-- **The price cannot rise unnoticed.** `max_price` in the purchase; any excess is returned.
+- **Sending coins to a vault takes nothing from buyers.** The term, the rate and the total
+  owed to existing buyers do not change. In a slot that already has buyers the coins are
+  booked as an early unlock of the sold base: buyers are paid their part sooner, the miner
+  gets the rest, and the same amount of real vesting moves to the miner's `extra`. An unsold
+  share therefore stands for fewer locked coins afterwards — see the buyer limits below.
+- **A purchase settles on the terms the buyer saw, or not at all.** `Buy` carries three
+  limits: `max_price` (the most to pay, fees included; any excess is returned),
+  `min_rate_ppm` (the lowest per-epoch rate) and `min_nominal` (the fewest locked coins the
+  share must stand for). `Quote` returns `total`, `rate_ppm` and `nominal` to pass in them.
+  The last two are optional in the message, and an interface that omits them leaves its
+  users exposed: `max_price` alone does not pin a trade. The miner can send coins to the
+  vault of a slot with buyers (shrinking what a share stands for), withdraw them back and
+  lower the rate in the same block, so that the total stays under `max_price` while the
+  buyer receives fewer locked coins with little or no discount. With the limits the purchase
+  is rejected instead (`RateBelowMin`, `NominalBelowMin`). `Config.buy_guards = true` marks
+  markets that accept them. Exact limits also reject a purchase that lands just after an
+  epoch change or a network penalty; the buyer quotes again.
 - **Distribution cannot be blocked.** Each delivery in `Distribute` is isolated: if a
   transfer to one recipient is impossible, the coins stay theirs and everyone else is paid.
   The minimum purchase is 0.1% of the slot (or the whole remainder), so a slot cannot be
@@ -100,6 +120,13 @@ What the contract guarantees and how it is tested (`market/tests/market.rs`, "se
 - **A vault obeys only the market**, and neither contract has an admin or upgrades.
 
 Known limitations:
+
+- The network reports one locked total and one balance per vault, so the contract cannot
+  tell an unlock from plain coins sent to the vault, nor new vesting from none. Every free
+  coin is treated as an unlock of the sold base. The alternative — booking unexplained coins
+  to the miner — would let a miner route another epoch's reward into the vault to hide the
+  buyers' unlocks and collect them, so it is deliberately not done. The cost is the shrinking
+  sellable base described above, which `min_nominal` and `min_rate_ppm` make harmless.
 
 - The contract cannot tell a network reward from someone else's vesting transfer. So the
   miner or their script must open a slot only after the real reward has arrived. If the

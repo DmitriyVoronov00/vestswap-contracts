@@ -1,0 +1,2 @@
+af10eb72ed787cc67870728ec13b4371a97364cae4ac9ecd4c05fbe590347865  gnk_slot_market.wasm
+ed2628fac9d6ba77781a2afb9b81c38111bea1dee31b02ea021240bbf092ef7c  gnk_slot_vault.wasm

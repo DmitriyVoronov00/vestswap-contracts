@@ -74,6 +74,7 @@ pub fn instantiate(deps: DepsMut, env: Env, _info: MessageInfo, msg: Instantiate
             fee_bps: msg.fee_bps,
             fee_min: msg.fee_min,
             interface_fee_max_bps: MAX_INTERFACE_FEE_BPS,
+            buy_guards: true,
         },
     )?;
     NEXT_ID.save(deps.storage, &1)?;
@@ -87,8 +88,9 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> R
         ExecuteMsg::Activate { slot_id } => activate(deps, info, slot_id),
         ExecuteMsg::SetRate { slot_id, rate_ppm } => set_rate(deps, info, slot_id, rate_ppm),
         ExecuteMsg::SetForSale { slot_id, for_sale } => set_for_sale(deps, info, slot_id, for_sale),
-        ExecuteMsg::Buy { slot_id, shares, max_price, recipient, interface_fee } => {
-            buy(deps, env, info, slot_id, shares, max_price, recipient, interface_fee)
+        ExecuteMsg::Buy { slot_id, shares, max_price, recipient, interface_fee, min_rate_ppm, min_nominal } => {
+            let limits = BuyLimits { max_price, min_rate_ppm, min_nominal };
+            buy(deps, env, info, slot_id, shares, limits, recipient, interface_fee)
         }
         ExecuteMsg::SetDelivery { slot_id, recipient, auto } => {
             set_delivery(deps, env, info, slot_id, recipient, auto)
@@ -114,6 +116,15 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> R
 ///
 /// Unlocks are attributed to `tracked` first, so late arrivals can never delay
 /// payouts to buyers — only speed them up.
+///
+/// The chain reports one locked total and one balance per vault, so an unlock cannot be
+/// told from plain coins sent to the vault, nor new vesting from none. Every free coin is
+/// therefore treated as an unlock of `tracked`. Treating it as a gift to the miner instead
+/// would let the miner route another reward into the vault to hide the buyers' unlocks and
+/// collect them. The price of this choice: coins sent to a slot with buyers pay out
+/// `tracked` early and so shrink what an unsold share stands for (the same amount of real
+/// vesting moves to `extra`). Existing buyers only gain from it; a new buyer is protected
+/// by `min_nominal` and `min_rate_ppm` in `Buy`.
 fn sync(deps: Deps, cfg: &Config, slot: &mut Slot) -> StdResult<()> {
     let balance = deps.querier.query_balance(&slot.vault, &cfg.denom)?.amount;
     let fresh = balance.saturating_sub(slot.undistributed);
@@ -399,13 +410,20 @@ fn purchase_interface_fee(
     Ok((Some(recipient), pricing::fee(price, fee.bps, Uint128::zero())))
 }
 
+/// The terms the buyer signed: the trade settles within all of them or not at all.
+struct BuyLimits {
+    max_price: Uint128,
+    min_rate_ppm: Option<u32>,
+    min_nominal: Option<Uint128>,
+}
+
 fn buy(
     deps: DepsMut,
     env: Env,
     info: MessageInfo,
     slot_id: u64,
     shares: u32,
-    max_price: Uint128,
+    limits: BuyLimits,
     recipient: Option<String>,
     interface_fee: Option<InterfaceFee>,
 ) -> Res {
@@ -445,7 +463,22 @@ fn buy(
     let total = price.checked_add(fee_amount).map_err(StdError::overflow)?;
     // Nominal of the purchased share at trade time: the trade history shows volume and return from it.
     let nominal = locked.multiply_ratio(shares, TOTAL_SHARES);
-    // Buyer protection: if the miner raised the price in the meantime, the trade is rejected.
+    // Buyer protection. The total alone does not pin the trade: coins sent to the vault are
+    // booked as unlocks of the sellable base, so the miner could shrink what a share stands
+    // for and lower the rate in the same block, keeping the total under `max_price` while
+    // the buyer gets fewer locked coins at a worse discount. The rate and the nominal are
+    // therefore checked on their own.
+    if let Some(min_rate_ppm) = limits.min_rate_ppm {
+        if slot.rate_ppm < min_rate_ppm {
+            return Err(ContractError::RateBelowMin { rate_ppm: slot.rate_ppm, min_rate_ppm });
+        }
+    }
+    if let Some(min_nominal) = limits.min_nominal {
+        if nominal < min_nominal {
+            return Err(ContractError::NominalBelowMin { nominal, min_nominal });
+        }
+    }
+    let max_price = limits.max_price;
     if total > max_price {
         return Err(ContractError::PriceAboveMax { total, max_price });
     }
@@ -725,7 +758,11 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             let protocol_fee = pricing::fee(price, cfg.fee_bps, cfg.fee_min);
             let fee = protocol_fee.checked_add(interface_amount).map_err(StdError::overflow)?;
             let total = price.checked_add(fee).map_err(StdError::overflow)?;
-            to_json_binary(&QuoteResponse { price, fee, protocol_fee, interface_fee: interface_amount, total, locked, remaining_epochs: remaining })
+            let nominal = locked.multiply_ratio(shares, TOTAL_SHARES);
+            to_json_binary(&QuoteResponse {
+                price, fee, protocol_fee, interface_fee: interface_amount, total, locked,
+                remaining_epochs: remaining, nominal, rate_ppm: slot.rate_ppm,
+            })
         }
         QueryMsg::VaultAddress { miner, epoch } => {
             let miner = deps.api.addr_validate(&miner)?;

@@ -3,6 +3,10 @@
 #
 #   KEY=deployer FEE_ADDRESS=gonka1... ./scripts/deploy.sh
 #
+# Optional: VAULT_CODE_ID=<id> reuses an already stored vault code instead of uploading it
+# again (the vault contract does not change between market versions); LABEL=<text> sets the
+# on-chain label of the new market.
+#
 # Requires: built artifacts/ (./scripts/build.sh), the inferenced CLI, jq and a key
 # with GNK for network fees. The market has no admin (--no-admin): once created, its
 # parameters and code cannot be changed, so check the values below before running.
@@ -67,9 +71,15 @@ echo "Market fee: fee_bps=$FEE_BPS fee_min=$FEE_MIN fee_address=$FEE_ADDRESS"
 read -r -p "These parameters can never be changed. Continue? [y/N] " ok
 [ "$ok" = "y" ] || exit 1
 
-echo "1/3 Uploading the vault code…"
-VAULT_CODE=$(store artifacts/gnk_slot_vault.wasm)
-echo "    vault code_id: $VAULT_CODE"
+if [ -n "${VAULT_CODE_ID:-}" ]; then
+  # The vault contract is unchanged between market versions: an already stored code can be reused.
+  VAULT_CODE="$VAULT_CODE_ID"
+  echo "1/3 Reusing the stored vault code_id: $VAULT_CODE"
+else
+  echo "1/3 Uploading the vault code…"
+  VAULT_CODE=$(store artifacts/gnk_slot_vault.wasm)
+  echo "    vault code_id: $VAULT_CODE"
+fi
 
 echo "2/3 Uploading the market code…"
 MARKET_CODE=$(store artifacts/gnk_slot_market.wasm)
@@ -81,7 +91,7 @@ INIT=$(jq -nc --arg denom "$DENOM" --argjson vault "$VAULT_CODE" --argjson epoch
   --arg fee_address "$FEE_ADDRESS" --argjson fee_bps "$FEE_BPS" --arg fee_min "$FEE_MIN" \
   '{denom: $denom, vault_code_id: $vault, vesting_epochs: $epochs, keeper_bps: $bps, keeper_cap: $cap, min_payout: $min,
     fee_address: $fee_address, fee_bps: $fee_bps, fee_min: $fee_min}')
-HASH=$("$BIN" tx wasm instantiate "$MARKET_CODE" "$INIT" --label "vestswap-market-v2" --no-admin "${TX_FLAGS[@]}" | jq -r .txhash)
+HASH=$("$BIN" tx wasm instantiate "$MARKET_CODE" "$INIT" --label "${LABEL:-vestswap-market-v3}" --no-admin "${TX_FLAGS[@]}" | jq -r .txhash)
 MARKET=$(wait_tx "$HASH" | attr instantiate _contract_address)
 
 echo
