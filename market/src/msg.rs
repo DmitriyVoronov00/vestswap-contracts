@@ -28,6 +28,9 @@ pub enum ExecuteMsg {
     CreateSlots { epochs: Vec<u64>, rate_ppm: u32 },
     /// Open a slot: its epoch has ended and the reward has arrived in the vault.
     /// Only the slot's miner can sign this, so an outsider cannot open it on "dust".
+    /// Opening fixes what is on sale and for how long: the vesting in the vault at this
+    /// moment, unlocking within `vesting_epochs`. A reward that arrives later stays the
+    /// miner's and is not sold through this slot, so open it after the reward has arrived.
     Activate { slot_id: u64 },
     /// The miner changes the rate. Applies only to the unsold remainder.
     SetRate { slot_id: u64, rate_ppm: u32 },

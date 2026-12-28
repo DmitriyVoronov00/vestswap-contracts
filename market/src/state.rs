@@ -26,6 +26,10 @@ pub struct Config {
     /// Capability marker for clients; always true. `Buy` accepts `min_rate_ppm` and
     /// `min_nominal`, and `Quote` returns the values to pass in them.
     pub buy_guards: bool,
+    /// Capability marker for clients; always true. The sellable base and the term of a slot
+    /// are fixed by `Activate`: vesting that arrives later is the miner's and is never sold,
+    /// so `remaining_epochs` cannot be shorter than the real wait for the coins on sale.
+    pub fixed_term: bool,
 }
 
 #[cw_serde]
@@ -39,14 +43,12 @@ pub struct Slot {
     pub for_sale: bool,
     /// Epoch in which the reward was seen in the vault. None — the slot is still waiting for it.
     pub activated_epoch: Option<u64>,
-    /// Epoch by which the vesting will be fully unlocked (upper estimate).
+    /// Epoch by which the vesting on sale will be fully unlocked (upper estimate). Set once
+    /// by `Activate` and never moved.
     pub end_epoch: u64,
-    /// Epoch of the last sync while the slot was open with no sales: `tracked` was the
-    /// locked vesting at that epoch. Used to tell new vesting from the old one.
-    pub synced_epoch: u64,
     /// Locked vesting that the slot's shares give a right to (the sellable base).
     pub tracked: Uint128,
-    /// Vesting that arrived after the first sale. Belongs to the miner and is not sold.
+    /// Vesting that arrived after the slot was opened. Belongs to the miner and is not sold.
     pub extra: Uint128,
     /// Shares sold, out of 1,000,000.
     pub sold_shares: u32,

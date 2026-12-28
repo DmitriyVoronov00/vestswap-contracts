@@ -1,396 +1,14 @@
-//! End-to-end market tests on cw-multi-test: real contract messages, real vaults
-//! (Instantiate2) and a simulated Gonka chain — epochs, vesting and reward
-//! recipients answer the same gRPC queries as on the network.
+//! End-to-end market tests on cw-multi-test. The simulated chain lives in `common`.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
+mod common;
 
-use anyhow::{bail, Result as AnyResult};
-use cosmwasm_std::testing::{MockApi, MockStorage};
-use cosmwasm_std::{
-    coins, Addr, Api, BankMsg, BankQuery, Binary, BlockInfo, CustomMsg, CustomQuery, Empty,
-    GrpcQuery, Querier, Storage, Uint128,
-};
-use cw_multi_test::{
-    App, AppBuilder, AppResponse, Bank, BankKeeper, BankSudo, ContractWrapper, CosmosRouter,
-    DistributionKeeper, Executor, FailingModule, GovFailingModule, IbcFailingModule, Module,
-    StakeKeeper, Stargate, SudoMsg, WasmKeeper,
-};
-use gnk_slot_market::contract::{execute, instantiate, query, reply, MIN_BUY_SHARES};
-use cosmwasm_schema::serde::de::DeserializeOwned;
+use anyhow::Result as AnyResult;
+use common::*;
+use cosmwasm_std::{coins, Uint128};
+use cw_multi_test::Executor;
+use gnk_slot_market::contract::MIN_BUY_SHARES;
 use gnk_slot_market::error::ContractError;
-use gnk_slot_market::msg::{
-    ExecuteMsg, InstantiateMsg, InterfaceFee, PositionResponse, QueryMsg, QuoteResponse, SlotResponse,
-};
-use prost::Message;
-
-const DENOM: &str = "ngonka";
-const GNK: u128 = 1_000_000_000;
-const VESTING: u64 = 180;
-const START_EPOCH: u64 = 100;
-
-// ───────────────────────── simulated Gonka chain ─────────────────────────
-
-#[derive(Default)]
-struct Chain {
-    epoch: u64,
-    /// address → still locked amounts by epoch: entry 0 unlocks at the next epoch change.
-    /// Same as x/streamvesting: a new reward is added on top of the existing schedule
-    /// and never restarts it.
-    vesting: HashMap<String, Vec<u128>>,
-    /// (miner, epoch) → reward recipient
-    recipients: HashMap<(String, u64), String>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct EpochResponse {
-    #[prost(uint64, tag = "1")]
-    epoch: u64,
-}
-#[derive(Clone, PartialEq, Message)]
-struct AddressRequest {
-    #[prost(string, tag = "1")]
-    address: String,
-}
-#[derive(Clone, PartialEq, Message)]
-struct Entry {
-    #[prost(uint64, tag = "1")]
-    epoch: u64,
-    #[prost(string, tag = "2")]
-    recipient: String,
-}
-#[derive(Clone, PartialEq, Message)]
-struct EntriesResponse {
-    #[prost(message, repeated, tag = "1")]
-    entries: Vec<Entry>,
-}
-#[derive(Clone, PartialEq, Message)]
-struct ProtoCoin {
-    #[prost(string, tag = "1")]
-    denom: String,
-    #[prost(string, tag = "2")]
-    amount: String,
-}
-#[derive(Clone, PartialEq, Message)]
-struct VestingResponse {
-    #[prost(message, repeated, tag = "1")]
-    total_amount: Vec<ProtoCoin>,
-}
-
-struct Gonka(Rc<RefCell<Chain>>);
-
-impl Chain {
-    /// AddVestedRewards: the amount is spread evenly over the next `VESTING` epochs,
-    /// the remainder goes to the first one.
-    fn add_vesting(&mut self, to: &str, amount: u128) {
-        let schedule = self.vesting.entry(to.to_string()).or_default();
-        if schedule.len() < VESTING as usize {
-            schedule.resize(VESTING as usize, 0);
-        }
-        let part = amount / VESTING as u128;
-        for entry in schedule.iter_mut() {
-            *entry += part;
-        }
-        schedule[0] += amount - part * VESTING as u128;
-    }
-}
-
-impl Stargate for Gonka {
-    fn query_grpc(
-        &self,
-        _api: &dyn Api,
-        _storage: &dyn Storage,
-        _querier: &dyn Querier,
-        _block: &BlockInfo,
-        request: GrpcQuery,
-    ) -> AnyResult<Binary> {
-        let chain = self.0.borrow();
-        let out = match request.path.as_str() {
-            "/inference.inference.Query/GetCurrentEpoch" => {
-                EpochResponse { epoch: chain.epoch }.encode_to_vec()
-            }
-            "/inference.inference.Query/ListClaimRecipients" => {
-                let who = AddressRequest::decode(request.data.as_slice()).map_err(|e| anyhow::anyhow!("{e}"))?.address;
-                let entries = chain
-                    .recipients
-                    .iter()
-                    .filter(|((miner, _), _)| *miner == who)
-                    .map(|((_, epoch), recipient)| Entry { epoch: *epoch, recipient: recipient.clone() })
-                    .collect();
-                EntriesResponse { entries }.encode_to_vec()
-            }
-            "/inference.streamvesting.Query/TotalVestingAmount" => {
-                let who = AddressRequest::decode(request.data.as_slice()).map_err(|e| anyhow::anyhow!("{e}"))?.address;
-                let left: u128 = chain.vesting.get(&who).map(|v| v.iter().sum()).unwrap_or(0);
-                let total_amount = if left > 0 {
-                    vec![ProtoCoin { denom: DENOM.into(), amount: left.to_string() }]
-                } else {
-                    vec![]
-                };
-                VestingResponse { total_amount }.encode_to_vec()
-            }
-            // Contracts on the network are allowed only these three queries.
-            other => bail!("query not allowed for contracts: {other}"),
-        };
-        Ok(Binary::from(out))
-    }
-}
-
-/// The chain's bank: as on the real network, some addresses (module accounts)
-/// cannot receive coins — such a transfer fails.
-struct PickyBank {
-    inner: BankKeeper,
-    blocked: String,
-}
-
-impl Bank for PickyBank {}
-
-impl Module for PickyBank {
-    type ExecT = BankMsg;
-    type QueryT = BankQuery;
-    type SudoT = BankSudo;
-
-    fn execute<ExecC, QueryC>(
-        &self,
-        api: &dyn Api,
-        storage: &mut dyn Storage,
-        router: &dyn CosmosRouter<ExecC = ExecC, QueryC = QueryC>,
-        block: &BlockInfo,
-        sender: Addr,
-        msg: BankMsg,
-    ) -> AnyResult<AppResponse>
-    where
-        ExecC: CustomMsg + DeserializeOwned + 'static,
-        QueryC: CustomQuery + DeserializeOwned + 'static,
-    {
-        if let BankMsg::Send { to_address, .. } = &msg {
-            if *to_address == self.blocked {
-                bail!("{to_address} is not allowed to receive funds");
-            }
-        }
-        self.inner.execute(api, storage, router, block, sender, msg)
-    }
-
-    fn query(
-        &self,
-        api: &dyn Api,
-        storage: &dyn Storage,
-        querier: &dyn Querier,
-        block: &BlockInfo,
-        request: BankQuery,
-    ) -> AnyResult<Binary> {
-        self.inner.query(api, storage, querier, block, request)
-    }
-
-    fn sudo<ExecC, QueryC>(
-        &self,
-        api: &dyn Api,
-        storage: &mut dyn Storage,
-        router: &dyn CosmosRouter<ExecC = ExecC, QueryC = QueryC>,
-        block: &BlockInfo,
-        msg: BankSudo,
-    ) -> AnyResult<AppResponse>
-    where
-        ExecC: CustomMsg + DeserializeOwned + 'static,
-        QueryC: CustomQuery + DeserializeOwned + 'static,
-    {
-        self.inner.sudo(api, storage, router, block, msg)
-    }
-}
-
-type TestApp = App<
-    PickyBank,
-    MockApi,
-    MockStorage,
-    FailingModule<Empty, Empty, Empty>,
-    WasmKeeper<Empty, Empty>,
-    StakeKeeper,
-    DistributionKeeper,
-    IbcFailingModule,
-    GovFailingModule,
-    Gonka,
->;
-
-struct World {
-    app: TestApp,
-    chain: Rc<RefCell<Chain>>,
-    market: Addr,
-    miner: Addr,
-    buyer: Addr,
-    other: Addr,
-    keeper: Addr,
-    fee_wallet: Addr,
-    /// An address the network does not allow transfers to.
-    blocked: Addr,
-}
-
-impl World {
-    /// Market with no delivery reward and a 1 GNK threshold.
-    /// All markets use the mandatory protocol fee.
-    fn new() -> Self {
-        Self::with_keeper(0)
-    }
-
-    fn with_keeper(keeper_bps: u16) -> Self {
-        Self::build(keeper_bps, 10, GNK / 10).unwrap()
-    }
-
-    /// Market with the mandatory protocol fee: 0.1%, minimum 0.1 GNK.
-    fn with_launch_fee() -> Self {
-        Self::build(0, 10, GNK / 10).unwrap()
-    }
-
-    fn build(keeper_bps: u16, fee_bps: u16, fee_min: u128) -> AnyResult<Self> {
-        let chain = Rc::new(RefCell::new(Chain { epoch: START_EPOCH, ..Default::default() }));
-        let api = MockApi::default().with_prefix("gonka");
-        let [miner, buyer, other, keeper, fee_wallet, deployer, blocked] =
-            ["miner", "buyer", "other", "keeper", "fee", "deployer", "blocked"].map(|n| api.addr_make(n));
-        let mut app: TestApp = AppBuilder::new()
-            .with_api(api)
-            .with_bank(PickyBank { inner: BankKeeper::new(), blocked: blocked.to_string() })
-            .with_stargate(Gonka(chain.clone()))
-            .build(|router, _, storage| {
-                for who in [&buyer, &other] {
-                    router.bank.inner.init_balance(storage, who, coins(10_000 * GNK, DENOM)).unwrap();
-                }
-            });
-        let vault_code = app.store_code(Box::new(ContractWrapper::new(
-            gnk_slot_vault::execute,
-            gnk_slot_vault::instantiate,
-            gnk_slot_vault::query,
-        )));
-        let market_code = app.store_code(Box::new(ContractWrapper::new(execute, instantiate, query).with_reply(reply)));
-        let market = app
-            .instantiate_contract(
-                market_code,
-                deployer,
-                &InstantiateMsg {
-                    denom: DENOM.into(),
-                    vault_code_id: vault_code,
-                    vesting_epochs: VESTING,
-                    keeper_bps,
-                    keeper_cap: Uint128::zero(),
-                    min_payout: Uint128::new(GNK),
-                    fee_address: fee_wallet.to_string(),
-                    fee_bps,
-                    fee_min: Uint128::new(fee_min),
-                },
-                &[],
-                "market",
-                None,
-            )?;
-        Ok(World { app, chain, market, miner, buyer, other, keeper, fee_wallet, blocked })
-    }
-
-    fn exec(&mut self, sender: &Addr, msg: ExecuteMsg, funds: u128) -> AnyResult<()> {
-        let coins = if funds > 0 { coins(funds, DENOM) } else { vec![] };
-        self.app.execute_contract(sender.clone(), self.market.clone(), &msg, &coins).map(|_| ())
-    }
-
-    fn fail(&mut self, sender: &Addr, msg: ExecuteMsg, funds: u128) -> ContractError {
-        self.exec(sender, msg, funds).unwrap_err().downcast().unwrap()
-    }
-
-    fn slot(&self, slot_id: u64) -> SlotResponse {
-        self.app.wrap().query_wasm_smart(&self.market, &QueryMsg::Slot { slot_id }).unwrap()
-    }
-
-    fn position(&self, holder: &Addr, slot_id: u64) -> PositionResponse {
-        let all: Vec<PositionResponse> = self
-            .app
-            .wrap()
-            .query_wasm_smart(
-                &self.market,
-                &QueryMsg::Positions { holder: holder.to_string(), start_after: None, limit: None },
-            )
-            .unwrap();
-        all.into_iter().find(|p| p.slot_id == slot_id).unwrap()
-    }
-
-    fn balance(&self, who: &Addr) -> u128 {
-        self.app.wrap().query_balance(who, DENOM).unwrap().amount.u128()
-    }
-
-    /// The miner creates a slot for an epoch and assigns its vault as the reward recipient.
-    fn connect(&mut self, epoch: u64, rate_ppm: u32) -> u64 {
-        let miner = self.miner.clone();
-        self.exec(&miner, ExecuteMsg::CreateSlots { epochs: vec![epoch], rate_ppm }, 0).unwrap();
-        let slots: Vec<SlotResponse> = self
-            .app
-            .wrap()
-            .query_wasm_smart(&self.market, &QueryMsg::Slots { start_after: None, limit: None })
-            .unwrap();
-        let slot = slots.into_iter().find(|s| s.slot.epoch == epoch).unwrap().slot;
-        self.chain.borrow_mut().recipients.insert((miner.to_string(), epoch), slot.vault.to_string());
-        slot.id
-    }
-
-    /// MsgClaimRewards: the epoch's reward goes into the assigned recipient's vesting.
-    fn claim_reward(&mut self, epoch: u64, amount: u128) {
-        let mut chain = self.chain.borrow_mut();
-        let to = chain
-            .recipients
-            .get(&(self.miner.to_string(), epoch))
-            .cloned()
-            .unwrap_or(self.miner.to_string());
-        chain.add_vesting(&to, amount);
-    }
-
-    /// New epoch (ProcessEpochUnlocks): the network moves the first entry of every
-    /// schedule to the recipient's balance.
-    fn next_epoch(&mut self) {
-        let mut unlocked = vec![];
-        {
-            let mut chain = self.chain.borrow_mut();
-            chain.epoch += 1;
-            for (addr, schedule) in chain.vesting.iter_mut() {
-                if schedule.is_empty() {
-                    continue;
-                }
-                let part = schedule.remove(0);
-                if part > 0 {
-                    unlocked.push((addr.clone(), part));
-                }
-            }
-        }
-        for (to_address, part) in unlocked {
-            let mint = BankSudo::Mint { to_address, amount: coins(part, DENOM) };
-            self.app.sudo(SudoMsg::Bank(mint)).unwrap();
-        }
-    }
-
-    /// A 1000 GNK slot at 0.1% per epoch, open for sale.
-    fn open_slot(&mut self) -> u64 {
-        let id = self.connect(START_EPOCH + 1, 1000);
-        self.next_epoch();
-        self.next_epoch();
-        self.claim_reward(START_EPOCH + 1, 1000 * GNK);
-        let miner = self.miner.clone();
-        self.exec(&miner, ExecuteMsg::Activate { slot_id: id }, 0).unwrap();
-        id
-    }
-
-    /// Another `amount` arrives in the address's vesting (someone else's reward routed here).
-    fn add_vesting(&mut self, to: &Addr, amount: u128) {
-        self.chain.borrow_mut().add_vesting(to.as_str(), amount);
-    }
-
-    fn mint(&mut self, to: &Addr, amount: u128) {
-        let mint = BankSudo::Mint { to_address: to.to_string(), amount: coins(amount, DENOM) };
-        self.app.sudo(SudoMsg::Bank(mint)).unwrap();
-    }
-
-    fn distribute(&mut self, slot_id: u64) {
-        let keeper = self.keeper.clone();
-        self.exec(&keeper, ExecuteMsg::Distribute { slot_id, start_after: None, limit: None }, 0).unwrap();
-    }
-
-    fn buy(&mut self, who: &Addr, slot_id: u64, shares: u32, max_price: u128) -> AnyResult<()> {
-        let msg = ExecuteMsg::Buy { slot_id, shares, max_price: Uint128::new(max_price), recipient: None, interface_fee: None, min_rate_ppm: None, min_nominal: None };
-        self.exec(who, msg, max_price)
-    }
-}
+use gnk_slot_market::msg::{ExecuteMsg, InterfaceFee, PositionResponse, QueryMsg, QuoteResponse};
 
 // ───────────────────────── miner and opening a slot ─────────────────────────
 
@@ -838,7 +456,7 @@ fn slot_opened_by_miner_on_dust_does_not_give_away_the_real_reward() {
 }
 
 #[test]
-fn reward_arriving_into_an_unsold_open_slot_is_sold_at_the_right_term() {
+fn reward_arriving_after_the_slot_was_opened_stays_with_the_miner() {
     let mut w = World::new();
     let id = w.connect(START_EPOCH + 1, 1000);
     let (vault, miner, buyer) = (w.slot(id).slot.vault, w.miner.clone(), w.buyer.clone());
@@ -850,18 +468,26 @@ fn reward_arriving_into_an_unsold_open_slot_is_sold_at_the_right_term() {
         w.next_epoch();
     }
     w.claim_reward(START_EPOCH + 1, 1000 * GNK);
-    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).ok();
+    // Only what was in the vault when the slot was opened is on sale, at the term fixed then.
     let slot = w.slot(id);
-    assert_eq!(slot.slot.extra.u128(), 0);
-    assert_eq!(slot.locked.u128(), 1000 * GNK + 18_000 - 300);
-    // The term is set almost entirely by the real reward: 179 or 180 epochs.
-    assert!(slot.remaining_epochs >= VESTING - 1, "{}", slot.remaining_epochs);
+    assert_eq!(slot.locked.u128(), 18_000 - 300);
+    assert_eq!(slot.slot.extra.u128(), 1000 * GNK);
+    assert_eq!(slot.remaining_epochs, VESTING - 3);
     w.buy(&buyer, id, 1_000_000, 1000 * GNK).unwrap();
-    assert!(w.balance(&w.miner) > 900 * GNK);
+    let before = w.balance(&miner);
+    for _ in 0..VESTING + 1 {
+        w.next_epoch();
+    }
+    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0).unwrap();
+    // The whole late reward comes back to the miner; the buyer holds only the dust bought.
+    let got = w.balance(&miner) - before;
+    assert!(got >= 1000 * GNK && got <= 1000 * GNK + 18_000, "miner got {got}");
+    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).unwrap();
+    assert!(w.position(&buyer, id).position.received.u128() <= 18_000);
 }
 
 #[test]
-fn coins_sent_to_an_unsold_slot_do_not_raise_the_discount() {
+fn coins_sent_to_an_unsold_open_slot_never_touch_the_term() {
     let mut w = World::new();
     let id = w.open_slot();
     for _ in 0..100 {
@@ -869,32 +495,36 @@ fn coins_sent_to_an_unsold_slot_do_not_raise_the_discount() {
     }
     let before = w.slot(id);
     assert_eq!(before.remaining_epochs, 80);
-    // A plain coin transfer to the vault is a gift to share owners; the term does not change.
+    // Free coins cannot be told from an unlock, so they are booked as one: 100 GNK less is
+    // on sale, the same amount of real vesting becomes the miner's, and the miner can
+    // withdraw the coins. The term does not move.
     let vault = before.slot.vault.clone();
-    w.mint(&vault, 500 * GNK);
+    w.mint(&vault, 100 * GNK);
     let after = w.slot(id);
     assert_eq!(after.remaining_epochs, 80);
-    assert_eq!(after.locked, before.locked);
-    assert_eq!(after.miner_claimable.u128(), before.miner_claimable.u128() + 500 * GNK);
-    // Dust in vesting does not move the term either.
+    assert_eq!(after.locked.u128(), before.locked.u128() - 100 * GNK);
+    assert_eq!(after.slot.extra.u128(), 100 * GNK);
+    assert_eq!(after.miner_claimable.u128(), before.miner_claimable.u128() + 100 * GNK);
+    // Dust in vesting does not move the term or the volume on sale either.
     w.add_vesting(&vault, 1000);
-    assert_eq!(w.slot(id).remaining_epochs, 80);
+    let dusted = w.slot(id);
+    assert_eq!((dusted.remaining_epochs, dusted.locked), (80, after.locked));
 }
 
 #[test]
-fn reward_arriving_into_a_long_untouched_open_slot_gets_the_right_term() {
+fn reward_arriving_into_an_open_slot_does_not_change_what_is_on_sale() {
     let mut w = World::new();
     let id = w.open_slot();
-    // Nobody touches the slot for 100 epochs: its books still show the full 1000 GNK.
+    // Nobody touches the slot for 100 epochs, then another 1000 GNK lands in its vault.
     for _ in 0..100 {
         w.next_epoch();
     }
     let vault = w.slot(id).slot.vault.clone();
     w.add_vesting(&vault, 1000 * GNK);
     let slot = w.slot(id);
-    // 444.4 GNK with 80 epochs left and 1000 GNK with 180: (80·444.4 + 180·1000) / 1444.4 = 149.2.
-    assert_eq!(slot.locked.u128(), 1_444_444_444_400);
-    assert_eq!(slot.remaining_epochs, 149);
+    assert_eq!(slot.locked.u128(), 444_444_444_400);
+    assert_eq!(slot.slot.extra.u128(), 1000 * GNK);
+    assert_eq!(slot.remaining_epochs, 80);
     // A transaction that stores the sync in between gives the same answer.
     let mut w = World::new();
     let id = w.open_slot();
@@ -905,15 +535,22 @@ fn reward_arriving_into_a_long_untouched_open_slot_gets_the_right_term() {
     w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0).unwrap();
     let vault = w.slot(id).slot.vault.clone();
     w.add_vesting(&vault, 1000 * GNK);
-    assert_eq!(w.slot(id).remaining_epochs, 149);
-    // Quote and Buy use that same term.
+    assert_eq!(w.slot(id).remaining_epochs, 80);
+    // Quote and Buy use that same base and term.
     let buyer = w.buyer.clone();
     let quote: QuoteResponse =
         w.app.wrap().query_wasm_smart(&w.market, &QueryMsg::Quote { slot_id: id, shares: 1_000_000, interface_fee: None }).unwrap();
-    assert_eq!(quote.remaining_epochs, 149);
+    assert_eq!((quote.remaining_epochs, quote.nominal.u128()), (80, 444_444_444_400));
     let before = w.balance(&miner);
     w.buy(&buyer, id, 1_000_000, quote.total.u128()).unwrap();
     assert_eq!(w.balance(&miner) - before, quote.price.u128());
+    // Unlocks pay the base first, so the buyer holds every coin well before the term ends.
+    for _ in 0..41 {
+        w.next_epoch();
+    }
+    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).unwrap();
+    let got = w.position(&buyer, id).position.received.u128();
+    assert!(got <= 444_444_444_400 && got >= 444_444_444_400 - 1000, "buyer got {got}");
 }
 
 #[test]
@@ -1192,6 +829,7 @@ fn config_announces_the_buyer_limits() {
     let w = World::new();
     let cfg: gnk_slot_market::state::Config = w.app.wrap().query_wasm_smart(&w.market, &QueryMsg::Config {}).unwrap();
     assert!(cfg.buy_guards);
+    assert!(cfg.fixed_term);
 }
 
 #[test]

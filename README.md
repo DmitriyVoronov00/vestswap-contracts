@@ -16,8 +16,13 @@ on their original market and must still be claimed there. This source also adds 
 from `Config.interface_fee_max_bps`; it keeps legacy markets on their original single fee.
 This source also adds the buyer limits `min_rate_ppm` and `min_nominal` to `Buy`. Markets
 that accept them answer `Config.buy_guards = true`; earlier markets reject the unknown
-fields, so clients must send them only where the marker is present. The vault contract is
-unchanged, so an already stored vault code can be reused for the new market.
+fields, so clients must send them only where the marker is present. This source also fixes
+what a slot sells and for how long when it is opened (`Config.fixed_term = true`): vesting
+that reaches an open slot later is the miner's and is never sold. On earlier markets a
+second reward could join an unsold open slot and leave it priced for a shorter wait than
+its coins really had, so an interface must check those markets' slots against the
+network's `vesting_schedule` before offering them. The vault contract is unchanged, so an
+already stored vault code can be reused for the new market.
 
 ## Two-tier fee examples
 
@@ -48,9 +53,15 @@ cargo test
 ```
 
 - `market/src/pricing.rs` — pricing formula and market fee.
+- `market/tests/common/mod.rs` — the simulated Gonka chain every test file shares, with
+  helpers for adversarial tests (other miners, plain transfers, penalties, the real schedule
+  of a vault, a check of the slot's books).
+- `market/tests/attacks.rs` — attack scenarios grouped by what the attacker is after, and
+  `market/tests/fuzz.rs` — seeded random runs that check the books after every transaction
+  and record replay files for other implementations. Both are described in `THREAT_MODEL.md`.
 - `market/tests/market.rs` — end-to-end scenarios on `cw-multi-test`: real market and vault
   messages, with the Gonka chain simulated (epochs, vesting and reward recipients answer the
-  same gRPC queries). Covered: connecting future epochs only, opening a slot only by its miner
+  same gRPC queries, see `common`). Covered: connecting future epochs only, opening a slot only by its miner
   and only after the reward arrives, payment to the miner and the market fee (a share of the
   price and a minimum per purchase), `max_price`, `min_rate_ppm` and `min_nominal` (including
   coins sent to the vault followed by a lowered rate), the 3% fee rate cap, the minimum purchase,
@@ -65,15 +76,22 @@ What the contract guarantees and how it is tested (`market/tests/market.rs`, "se
 - **Only its miner opens a slot.** An outsider cannot call `Activate`: otherwise they could
   drop "dust" in before the reward arrives and block the sale of the epoch. The command
   succeeds only after the slot's epoch has ended and only if the vault holds vesting.
-- **A sold share is a share of the vesting that was in the vault at the sale.** Vesting that
-  reaches the vault after the first sale is booked separately (`extra`) and goes to the
-  miner. So a slot cannot be opened on "dust", bought out for next to nothing and then
-  collect the real reward. While no shares are sold, incoming amounts top up the volume on
-  sale and the term is recomputed by volume.
+- **A share is a share of the vesting that was in the vault when the slot was opened.**
+  `Activate` fixes the volume on sale and its term (`opening epoch + vesting_epochs`) for
+  good. Vesting that reaches the vault later is booked separately (`extra`), goes to the
+  miner and is never sold. So a slot cannot be opened on "dust", bought out for next to
+  nothing and then collect the real reward, and a later reward cannot leave the slot priced
+  for a shorter wait than its coins have. Until the slot is opened every arrival tops up
+  what will be on sale.
+- **The stated term is never shorter than the real wait.** Everything locked when the slot
+  is opened unlocks within `vesting_epochs`, and unlocks pay the volume on sale first, so
+  the coins a buyer pays for unlock within `remaining_epochs` — earlier when the slot was
+  opened late or holds later vesting of the miner. Only a network penalty can break this
+  (the miner's part absorbs it first).
 - **Late arrivals do not delay buyers.** Unlocks are attributed to the sold base of the slot
   first; payouts can only speed up.
 - **Sending coins to a vault takes nothing from buyers.** The term, the rate and the total
-  owed to existing buyers do not change. In a slot that already has buyers the coins are
+  owed to existing buyers do not change. In an open slot the coins are
   booked as an early unlock of the sold base: buyers are paid their part sooner, the miner
   gets the rest, and the same amount of real vesting moves to the miner's `extra`. An unsold
   share therefore stands for fewer locked coins afterwards — see the buyer limits below.
@@ -139,15 +157,14 @@ Known limitations:
 - The tests simulate vesting the way Gonka's `x/streamvesting` does it: a new arrival is
   spread over the next `vesting_epochs` on top of the existing schedule (the division
   remainder goes to the first epoch) and one entry unlocks per epoch.
-- A slot's term is an estimate: the contract can see only the vesting amount, not its
-  schedule. A slot opens with `opening epoch + vesting_epochs`, so open it right after the
-  reward arrives. When more vesting reaches an open slot with no sales, the term becomes
-  the volume-weighted average of the old and the new part; the old part still locked is
-  estimated from the time since the slot was last synced, so a slot nobody touched for a
-  long time is priced the same as one synced every epoch.
+- A slot's term is an upper bound: the contract can see only the vesting amount, not its
+  schedule. A slot opens with `opening epoch + vesting_epochs` and the term never moves
+  afterwards, so open it right after the reward arrives: a late opening sells at a larger
+  discount than the real wait calls for.
 - `Quote` answers only for what `Buy` would accept: a slot that is not open or is off sale
-  returns the `NotForSale` error instead of a zero price, and an amount below the 0.1%
-  minimum that is not the whole remainder returns `PurchaseTooSmall`.
+  returns the `NotForSale` error instead of a zero price, a slot with nothing left on sale
+  returns `NothingLocked`, and an amount below the 0.1% minimum that is not the whole
+  remainder returns `PurchaseTooSmall`.
 - `Routed` compares addresses ignoring case: the network accepts an all-uppercase bech32
   recipient and pays it just the same.
 - Slots can be created at most 40 epochs ahead — as far as the network assigns reward
@@ -164,11 +181,16 @@ Known limitations:
 
 None of these lets anyone take or lock funds; they are stated so nobody has to discover them.
 
-- **The remaining term is an estimate.** The network reports one locked total per vault, not
-  a schedule, so `extend_term` derives the term from volume and elapsed time. Several
-  top-ups with no sync in between make it slightly long (a slightly larger discount for the
-  buyer); a late opening or a slashed schedule makes it slightly short. `Quote` and `Buy`
-  always use the same term, and the error is bounded by `vesting_epochs`.
+- **A reward that arrives after the slot was opened cannot be sold through it.** It stays
+  the miner's and unlocks to the miner. Anyone can route a token reward to a vault before
+  the real one, but only the miner opens the slot, and the `activate` event states the
+  amount that went on sale: open the slot after the real reward has arrived.
+- **Coins sent to an open slot take volume off sale.** They are booked as an unlock of the
+  volume on sale, coin for coin, and paid to the share owners — to the miner for the unsold
+  part. The sender loses the coins; the same amount of real vesting becomes the miner's
+  `extra`. The price of every remaining coin does not change.
+- **The term is longer than the real wait when the slot is opened late**, or when the vault
+  holds later vesting of the miner. That is in the buyer's favor and the miner's choice.
 - **The config is immutable and tied to the network's vesting period.** `vesting_epochs`
   must equal the network's reward vesting (180 today). If governance changes it, a new
   market has to be created; existing slots keep paying out.

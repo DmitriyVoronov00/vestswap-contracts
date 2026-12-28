@@ -75,6 +75,7 @@ pub fn instantiate(deps: DepsMut, env: Env, _info: MessageInfo, msg: Instantiate
             fee_min: msg.fee_min,
             interface_fee_max_bps: MAX_INTERFACE_FEE_BPS,
             buy_guards: true,
+            fixed_term: true,
         },
     )?;
     NEXT_ID.save(deps.storage, &1)?;
@@ -108,11 +109,12 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> R
 /// Reconciles the slot's books with the chain. A vault receives coins in two ways: vesting
 /// (`locked`, still locked) and balance (already unlocked).
 ///
-/// Sold shares give a right only to the vesting that was in the vault at the moment of
-/// sale (`tracked`). Anything that arrives later, while the slot has buyers, is booked
-/// separately (`extra`) and belongs to the miner: otherwise a slot could be opened on
-/// "dust", bought out for next to nothing, and collect the real reward once it arrives.
-/// While no shares are sold, incoming amounts top up the volume on sale.
+/// Shares give a right only to the vesting that was in the vault when the slot was opened
+/// (`tracked`). Until then every arrival tops up that base. From `Activate` on the base and
+/// its term are fixed: anything that arrives later is booked separately (`extra`), belongs
+/// to the miner and is never sold. Otherwise a slot could be opened on "dust", bought out
+/// for next to nothing and collect the real reward once it arrives — or a second reward
+/// could join an open slot and leave it priced for a shorter wait than its coins really have.
 ///
 /// Unlocks are attributed to `tracked` first, so late arrivals can never delay
 /// payouts to buyers — only speed them up.
@@ -121,28 +123,19 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> R
 /// told from plain coins sent to the vault, nor new vesting from none. Every free coin is
 /// therefore treated as an unlock of `tracked`. Treating it as a gift to the miner instead
 /// would let the miner route another reward into the vault to hide the buyers' unlocks and
-/// collect them. The price of this choice: coins sent to a slot with buyers pay out
-/// `tracked` early and so shrink what an unsold share stands for (the same amount of real
-/// vesting moves to `extra`). Existing buyers only gain from it; a new buyer is protected
-/// by `min_nominal` and `min_rate_ppm` in `Buy`.
+/// collect them. The price of this choice: coins sent to an open slot pay out `tracked`
+/// early and so shrink what an unsold share stands for (the same amount of real vesting
+/// moves to `extra`). Existing buyers only gain from it; a new buyer is protected by
+/// `min_nominal` and `min_rate_ppm` in `Buy`.
 fn sync(deps: Deps, cfg: &Config, slot: &mut Slot) -> StdResult<()> {
     let balance = deps.querier.query_balance(&slot.vault, &cfg.denom)?.amount;
     let fresh = balance.saturating_sub(slot.undistributed);
     let locked = gonka::total_vesting(&deps.querier, &slot.vault, &cfg.denom)?;
     let known = slot.tracked + slot.extra;
     let now = locked + fresh;
-    // The term of an open slot moves only until its first sale, so only then is the epoch needed.
-    let repriced = if slot.sold_shares == 0 && slot.activated_epoch.is_some() {
-        Some(gonka::current_epoch(&deps.querier)?)
-    } else {
-        None
-    };
     if now > known {
         let top_up = now - known;
-        if slot.sold_shares == 0 {
-            if let Some(current) = repriced {
-                extend_term(cfg, slot, current, top_up, locked);
-            }
+        if slot.activated_epoch.is_none() {
             slot.tracked += top_up;
         } else {
             slot.extra += top_up;
@@ -153,9 +146,6 @@ fn sync(deps: Deps, cfg: &Config, slot: &mut Slot) -> StdResult<()> {
         let from_extra = gap.min(slot.extra);
         slot.extra -= from_extra;
         slot.tracked -= gap - from_extra;
-    }
-    if let Some(current) = repriced {
-        slot.synced_epoch = current;
     }
     if !fresh.is_zero() {
         let own = fresh.min(slot.tracked);
@@ -168,35 +158,6 @@ fn sync(deps: Deps, cfg: &Config, slot: &mut Slot) -> StdResult<()> {
         slot.undistributed += fresh;
     }
     Ok(())
-}
-
-/// More vesting arrived in an open slot with no sales: the term until full unlock is the
-/// volume-weighted average of the old and the new vesting, rounded down.
-///
-/// `slot.tracked` is the vesting seen at the last sync (`slot.synced_epoch`) and part of it
-/// has unlocked since then, however long ago that was. The old vesting still locked is
-/// therefore estimated from the elapsed time, rounded up, and only what is locked above it
-/// counts as new. Plain coins sent to the vault are not locked and never extend the term.
-fn extend_term(cfg: &Config, slot: &mut Slot, current: u64, top_up: Uint128, locked: Uint128) {
-    let left = slot.end_epoch.saturating_sub(current);
-    let left_then = slot.end_epoch.saturating_sub(slot.synced_epoch);
-    let expected = if left_then == 0 {
-        Uint128::zero()
-    } else {
-        let part = Uint256::from(slot.tracked) * Uint256::from(left);
-        let part = (part + Uint256::from(left_then - 1)) / Uint256::from(left_then);
-        Uint128::try_from(part).unwrap_or(Uint128::MAX)
-    };
-    let vested = top_up.min(locked.saturating_sub(expected));
-    if vested.is_zero() {
-        return;
-    }
-    let old = locked - vested;
-    let term = Uint256::from(left) * Uint256::from(old)
-        + Uint256::from(cfg.vesting_epochs) * Uint256::from(vested);
-    let term = term / Uint256::from(locked);
-    let term = Uint128::try_from(term).map(|t| t.u128() as u64).unwrap_or(cfg.vesting_epochs);
-    slot.end_epoch = current + term.min(cfg.vesting_epochs);
 }
 
 fn accrued(acc_now: Uint256, acc_then: Uint256, shares: u32) -> Uint128 {
@@ -304,7 +265,6 @@ fn create_slots(deps: DepsMut, env: Env, info: MessageInfo, epochs: Vec<u64>, ra
             for_sale: true,
             activated_epoch: None,
             end_epoch: 0,
-            synced_epoch: 0,
             tracked: Uint128::zero(),
             extra: Uint128::zero(),
             sold_shares: 0,
@@ -342,9 +302,10 @@ fn activate(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
     if slot.tracked.is_zero() {
         return Err(ContractError::NothingLocked);
     }
+    // The sellable base and its term are fixed here for good. Everything locked now unlocks
+    // within `vesting_epochs`, whenever it arrived, so the term can only be overstated.
     slot.activated_epoch = Some(current);
     slot.end_epoch = current + cfg.vesting_epochs;
-    slot.synced_epoch = current;
     SLOTS.save(deps.storage, slot_id, &slot)?;
     Ok(Response::new()
         .add_attribute("action", "activate")
@@ -752,6 +713,9 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             }
             sync(deps, &cfg, &mut slot)?;
             let locked = slot.tracked;
+            if locked.is_zero() {
+                return Err(StdError::generic_err(ContractError::NothingLocked.to_string()));
+            }
             let remaining = remaining_epochs(&slot, gonka::current_epoch(&deps.querier)?);
             let price = pricing::price(locked, remaining, slot.rate_ppm, shares);
             let (_, interface_amount) = purchase_interface_fee(deps, &env, &slot, price, interface_fee)?;
@@ -781,7 +745,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
 fn slot_view(deps: Deps, cfg: &Config, mut slot: Slot, current_epoch: u64) -> StdResult<SlotResponse> {
     sync(deps, cfg, &mut slot)?;
     settle_miner(&mut slot);
-    // The sellable base of the slot; vesting that arrived after the first sale is in `slot.extra`.
+    // The sellable base of the slot; vesting that arrived after it was opened is in `slot.extra`.
     let locked = slot.tracked;
     let remaining = if slot.activated_epoch.is_some() { remaining_epochs(&slot, current_epoch) } else { cfg.vesting_epochs };
     Ok(SlotResponse {
