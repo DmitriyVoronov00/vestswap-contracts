@@ -30,6 +30,13 @@ pub struct Config {
     /// are fixed by `Activate`: vesting that arrives later is the miner's and is never sold,
     /// so `remaining_epochs` cannot be shorter than the real wait for the coins on sale.
     pub fixed_term: bool,
+    /// Capability marker for clients; always true. A further purchase in the same slot cannot
+    /// change the buyer's delivery address: `Buy.recipient` must be absent or equal to the
+    /// saved one, and only `SetDelivery` changes it.
+    pub fixed_recipient: bool,
+    /// Capability marker for clients; always true. `Claim` and `WithdrawUnsold` accept an
+    /// optional `amount`, the most to pay out now.
+    pub partial_payouts: bool,
 }
 
 #[cw_serde]

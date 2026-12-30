@@ -27,6 +27,10 @@ pub enum ContractError {
     PurchaseTooSmall { min_shares: u32 },
     #[error("delivery address cannot be the market or the slot vault")]
     BadRecipient,
+    #[error("this share is already delivered to {saved}; change the address with SetDelivery")]
+    RecipientDiffers { saved: String },
+    #[error("only Buy accepts coins")]
+    FundsNotAccepted,
     #[error("the miner cannot buy shares of their own slot; unsold unlocks are withdrawn with WithdrawUnsold")]
     OwnSlot,
     #[error("slot is already open")]

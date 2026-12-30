@@ -143,6 +143,9 @@ impl Stargate for Gonka {
 pub struct PickyBank {
     pub inner: BankKeeper,
     pub blocked: String,
+    /// address → coins on its balance that cannot be sent yet (a vesting account handed over
+    /// to it before it thawed).
+    pub frozen: Rc<RefCell<HashMap<String, u128>>>,
 }
 
 impl Bank for PickyBank {}
@@ -168,6 +171,18 @@ impl Module for PickyBank {
         if let BankMsg::Send { to_address, .. } = &msg {
             if *to_address == self.blocked {
                 bail!("{to_address} is not allowed to receive funds");
+            }
+        }
+        // As in x/bank: only the spendable part of a balance can be sent, to anyone, the
+        // sender itself included.
+        if let BankMsg::Send { amount, .. } = &msg {
+            let frozen = self.frozen.borrow().get(sender.as_str()).copied().unwrap_or(0);
+            if frozen > 0 {
+                let raw = self.inner.query(api, storage, &cosmwasm_std::testing::MockQuerier::<Empty>::new(&[]), block, BankQuery::Balance { address: sender.to_string(), denom: DENOM.into() })?;
+                let held = cosmwasm_std::from_json::<cosmwasm_std::BalanceResponse>(&raw)?.amount.amount.u128();
+                if amount.iter().map(|c| c.amount.u128()).sum::<u128>() > held.saturating_sub(frozen) {
+                    bail!("spendable balance is smaller than the amount");
+                }
             }
         }
         self.inner.execute(api, storage, router, block, sender, msg)
@@ -224,6 +239,7 @@ pub struct World {
     pub fee_wallet: Addr,
     /// An address the network does not allow transfers to.
     pub blocked: Addr,
+    pub frozen: Rc<RefCell<HashMap<String, u128>>>,
 }
 
 impl World {
@@ -247,9 +263,10 @@ impl World {
         let api = MockApi::default().with_prefix("gonka");
         let [miner, buyer, other, keeper, fee_wallet, deployer, blocked] =
             ["miner", "buyer", "other", "keeper", "fee", "deployer", "blocked"].map(|n| api.addr_make(n));
+        let frozen = Rc::new(RefCell::new(HashMap::new()));
         let mut app: TestApp = AppBuilder::new()
             .with_api(api)
-            .with_bank(PickyBank { inner: BankKeeper::new(), blocked: blocked.to_string() })
+            .with_bank(PickyBank { inner: BankKeeper::new(), blocked: blocked.to_string(), frozen: frozen.clone() })
             .with_stargate(Gonka(chain.clone()))
             .build(|router, _, storage| {
                 for who in [&buyer, &other] {
@@ -281,7 +298,7 @@ impl World {
                 "market",
                 None,
             )?;
-        Ok(World { app, chain, market, miner, buyer, other, keeper, fee_wallet, blocked })
+        Ok(World { app, chain, market, miner, buyer, other, keeper, fee_wallet, blocked, frozen })
     }
 
     pub fn exec(&mut self, sender: &Addr, msg: ExecuteMsg, funds: u128) -> AnyResult<()> {
@@ -489,6 +506,22 @@ impl World {
             "slot {slot_id}: {} on sale for {} epochs, the network unlocks it in {real}",
             view.locked, view.remaining_epochs
         );
+    }
+
+    /// What a full purchase of the coins on sale is really worth at the slot's rate: every
+    /// part priced by the epoch in which the network unlocks it, the slot's base paid first.
+    pub fn exact_value(&self, slot_id: u64) -> u128 {
+        let view = self.slot(slot_id);
+        let chain = self.chain.borrow();
+        let mut left = view.locked.u128();
+        let mut ppm = 0u128;
+        for (i, part) in chain.vesting.get(view.slot.vault.as_str()).into_iter().flatten().enumerate() {
+            let own = left.min(*part);
+            ppm += own * 1_000_000u128.saturating_sub(view.slot.rate_ppm as u128 * (i as u128 + 1));
+            left -= own;
+        }
+        assert_eq!(left, 0);
+        ppm / 1_000_000
     }
 
     /// A network penalty: every locked entry of the address loses `percent` of itself.

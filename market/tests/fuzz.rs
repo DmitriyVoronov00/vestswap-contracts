@@ -60,6 +60,15 @@ impl Run {
         Some(self.slots[i])
     }
 
+    /// Everything accrued, or a random part of it.
+    fn part(&mut self) -> (Option<Uint128>, String) {
+        if !self.rng.chance(30) {
+            return (None, "null".into());
+        }
+        let amount = self.rng.range(0, 20_000) as u128 * GNK / 1000;
+        (Some(Uint128::new(amount)), format!("\"{amount}\""))
+    }
+
     /// One random action. Returns its replay record: `"op",[args],ok`.
     fn act(&mut self) -> Option<(String, bool)> {
         let roll = self.rng.range(1, 100);
@@ -115,8 +124,9 @@ impl Run {
             return Some((format!(r#""sale",["miner{m}",{id},{on}]"#), ok));
         }
         if roll <= 66 {
-            let ok = self.w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0).is_ok();
-            return Some((format!(r#""withdraw",["miner{m}",{id}]"#), ok));
+            let (amount, text) = self.part();
+            let ok = self.w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount }, 0).is_ok();
+            return Some((format!(r#""withdraw",["miner{m}",{id},{text}]"#), ok));
         }
         if roll <= 72 {
             let keeper = self.w.keeper.clone();
@@ -131,8 +141,9 @@ impl Run {
         let b = self.rng.range(0, BUYERS as u64 - 1) as usize;
         let buyer = self.buyers[b].clone();
         if roll <= 82 {
-            let ok = self.w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).is_ok();
-            return Some((format!(r#""claim",["buyer{b}",{id}]"#), ok));
+            let (amount, text) = self.part();
+            let ok = self.w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount }, 0).is_ok();
+            return Some((format!(r#""claim",["buyer{b}",{id},{text}]"#), ok));
         }
         if roll <= 84 {
             let auto = self.rng.chance(50);
@@ -167,8 +178,11 @@ impl Run {
             (Some(q), _) => (q.total.u128(), Some(q.rate_ppm), Some(q.nominal.u128())),
             (None, _) => (1_000_000 * GNK, None, None),
         };
+        // Sometimes delivered to another buyer, which a further purchase must not change.
+        let to = if self.rng.chance(20) { Some(self.rng.range(0, BUYERS as u64 - 1) as usize) } else { None };
+        let saved = self.w.positions(&buyer).into_iter().find(|p| p.slot_id == id).map(|p| p.position.recipient);
         let msg = ExecuteMsg::Buy {
-            slot_id: id, shares, max_price: Uint128::new(max_price), recipient: None, interface_fee,
+            slot_id: id, shares, max_price: Uint128::new(max_price), recipient: to.map(|i| self.buyers[i].to_string()), interface_fee,
             min_rate_ppm: min_rate, min_nominal: min_nominal.map(Uint128::new),
         };
         let before = self.w.balance(&buyer);
@@ -177,6 +191,8 @@ impl Run {
             let q = quote.expect("a purchase settled that Quote refused");
             assert!(before - self.w.balance(&buyer) <= max_price);
             assert_eq!(before - self.w.balance(&buyer), q.total.u128(), "Buy and Quote disagree");
+            let now = self.w.position(&buyer, id).position.recipient;
+            assert!(saved.map_or(true, |s| s == now), "a further purchase changed the delivery address");
             *self.bought.entry((b, id)).or_default() += q.nominal.u128();
         } else {
             assert_eq!(self.w.balance(&buyer), before, "a rejected purchase moved coins");
@@ -184,10 +200,11 @@ impl Run {
         let opt = |v: Option<String>| v.unwrap_or("null".into());
         Some((
             format!(
-                r#""buy",["buyer{b}",{id},{shares},"{max_price}",{},{},{}]"#,
+                r#""buy",["buyer{b}",{id},{shares},"{max_price}",{},{},{},{}]"#,
                 opt(min_rate.map(|r| r.to_string())),
                 opt(min_nominal.map(|n| format!("\"{n}\""))),
                 opt(fee_bps.map(|f| f.to_string())),
+                opt(to.map(|i| format!("\"buyer{i}\""))),
             ),
             ok,
         ))
@@ -251,10 +268,10 @@ impl Run {
         }
         for (id, m) in self.slots.clone() {
             for buyer in self.buyers.clone() {
-                let _ = self.w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0);
+                let _ = self.w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0);
             }
             let miner = self.miners[m].clone();
-            let _ = self.w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0);
+            let _ = self.w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0);
         }
         self.check();
         if self.slashing {

@@ -5,6 +5,7 @@ use cosmwasm_std::Uint128;
 use crate::state::{Config, Position, Slot};
 
 #[cw_serde]
+#[serde(deny_unknown_fields)]
 pub struct InstantiateMsg {
     pub denom: String,
     pub vault_code_id: u64,
@@ -21,7 +22,10 @@ pub struct InstantiateMsg {
     pub fee_min: Uint128,
 }
 
+/// A field the market does not know is an error in every message: a typo in the name of a
+/// buyer limit must not silently remove the limit. Only `Buy` accepts coins.
 #[cw_serde]
+#[serde(deny_unknown_fields)]
 pub enum ExecuteMsg {
     /// The miner creates slots (and their vaults) for future epochs, then assigns the
     /// vaults as reward recipients with MsgSetClaimRecipients.
@@ -47,6 +51,9 @@ pub enum ExecuteMsg {
     /// anyone can send coins to the vault (which shrinks the sellable base) right before the
     /// purchase executes, and then the purchase is rejected instead of settling on worse terms.
     /// Both are optional; take them from `Quote`.
+    /// `recipient` sets the delivery address of a first purchase. The address belongs to the
+    /// buyer's whole share in the slot, so a further purchase must omit it or repeat the saved
+    /// one; change it with `SetDelivery`.
     /// The slot's miner cannot buy from themselves: the unsold part is already theirs (WithdrawUnsold).
     Buy {
         slot_id: u64,
@@ -59,11 +66,16 @@ pub enum ExecuteMsg {
     },
     /// The buyer changes the delivery address and/or switches off delivery through Distribute.
     SetDelivery { slot_id: u64, recipient: Option<String>, auto: Option<bool> },
-    /// The buyer collects everything accrued. No reward to third parties.
-    Claim { slot_id: u64 },
+    /// The buyer collects everything accrued, or at most `amount` of it. No reward to third
+    /// parties. With nothing accrued it succeeds and pays nothing, so it never cancels the
+    /// other messages of the transaction. `amount` helps when the vault can send only part of
+    /// its balance (see "A frozen account" in the README).
+    Claim { slot_id: u64, amount: Option<Uint128> },
     /// The miner withdraws unlocks of the unsold remainder to their wallet. Also works for a
     /// slot they never opened or removed from sale. No fees and no discount.
-    WithdrawUnsold { slot_id: u64 },
+    /// `amount` limits the payout. What is owed to the slot's buyers must stay payable, or the
+    /// withdrawal is rejected.
+    WithdrawUnsold { slot_id: u64, amount: Option<Uint128> },
     /// Send accrued unlocks in full to the slot's buyers. Anyone can call it;
     /// the caller pays network gas and receives no reward.
     /// If a transfer to a recipient fails, their automatic delivery is off until SetDelivery.
@@ -72,6 +84,7 @@ pub enum ExecuteMsg {
 
 #[cw_serde]
 #[derive(QueryResponses)]
+#[serde(deny_unknown_fields)]
 pub enum QueryMsg {
     #[returns(Config)]
     Config {},
@@ -97,6 +110,8 @@ pub struct SlotResponse {
     pub current_epoch: u64,
     /// Locked vesting that is sold in shares (see `Slot::tracked`).
     pub locked: Uint128,
+    /// Epochs within which `locked` unlocks (upper estimate). Shorter than `slot.end_epoch`
+    /// suggests when the miner's later vesting (`slot.extra`) speeds the unlocks up.
     pub remaining_epochs: u64,
     /// Unlocked and waiting to be distributed to buyers / the miner.
     pub undistributed: Uint128,
@@ -114,6 +129,7 @@ pub struct PositionResponse {
 }
 
 #[cw_serde]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceFee {
     pub recipient: String,
     pub bps: u16,

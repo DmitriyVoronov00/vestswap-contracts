@@ -41,7 +41,10 @@ const MAX_LIMIT: u32 = 100;
 type Res = Result<Response, ContractError>;
 
 #[cfg_attr(not(feature = "library"), entry_point)]
-pub fn instantiate(deps: DepsMut, env: Env, _info: MessageInfo, msg: InstantiateMsg) -> Res {
+pub fn instantiate(deps: DepsMut, env: Env, info: MessageInfo, msg: InstantiateMsg) -> Res {
+    if !info.funds.is_empty() {
+        return Err(ContractError::FundsNotAccepted);
+    }
     if msg.denom.is_empty() {
         return Err(ContractError::InvalidConfig("denom is empty".into()));
     }
@@ -76,6 +79,8 @@ pub fn instantiate(deps: DepsMut, env: Env, _info: MessageInfo, msg: Instantiate
             interface_fee_max_bps: MAX_INTERFACE_FEE_BPS,
             buy_guards: true,
             fixed_term: true,
+            fixed_recipient: true,
+            partial_payouts: true,
         },
     )?;
     NEXT_ID.save(deps.storage, &1)?;
@@ -84,6 +89,11 @@ pub fn instantiate(deps: DepsMut, env: Env, _info: MessageInfo, msg: Instantiate
 
 #[cfg_attr(not(feature = "library"), entry_point)]
 pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> Res {
+    // The market has no way to return coins, so anything attached to another message would be
+    // stuck in it forever.
+    if !info.funds.is_empty() && !matches!(msg, ExecuteMsg::Buy { .. }) {
+        return Err(ContractError::FundsNotAccepted);
+    }
     match msg {
         ExecuteMsg::CreateSlots { epochs, rate_ppm } => create_slots(deps, env, info, epochs, rate_ppm),
         ExecuteMsg::Activate { slot_id } => activate(deps, info, slot_id),
@@ -96,8 +106,8 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> R
         ExecuteMsg::SetDelivery { slot_id, recipient, auto } => {
             set_delivery(deps, env, info, slot_id, recipient, auto)
         }
-        ExecuteMsg::Claim { slot_id } => claim(deps, info, slot_id),
-        ExecuteMsg::WithdrawUnsold { slot_id } => withdraw_unsold(deps, info, slot_id),
+        ExecuteMsg::Claim { slot_id, amount } => claim(deps, info, slot_id, amount),
+        ExecuteMsg::WithdrawUnsold { slot_id, amount } => withdraw_unsold(deps, info, slot_id, amount),
         ExecuteMsg::Distribute { slot_id, start_after, limit } => {
             distribute(deps, info, slot_id, start_after, limit)
         }
@@ -176,8 +186,28 @@ fn settle_position(slot: &Slot, pos: &mut Position) {
     pos.acc = slot.acc;
 }
 
-fn remaining_epochs(slot: &Slot, current_epoch: u64) -> u64 {
-    slot.end_epoch.saturating_sub(current_epoch).max(1)
+/// Epochs within which the volume on sale unlocks. Call after `sync`.
+///
+/// On its own the base unlocks by `end_epoch`, in `term` epochs. Vesting that joined the vault
+/// later (`extra`) pays the base first, so the base runs out sooner and must not be discounted
+/// for the whole term. In every epoch at least `tracked / term` of the base's own schedule and
+/// at least `extra / vesting_epochs` of the later one unlock: a later arrival is spread over
+/// `vesting_epochs` and lasts beyond the term. The base is therefore paid within
+///
+///   tracked / (tracked / term + extra / vesting_epochs)
+///
+/// epochs. Both rates are lower bounds and the result is rounded up, so it still never
+/// understates the wait.
+fn remaining_epochs(cfg: &Config, slot: &Slot, current_epoch: u64) -> u64 {
+    let term = slot.end_epoch.saturating_sub(current_epoch).max(1);
+    if slot.extra.is_zero() || slot.tracked.is_zero() {
+        return term;
+    }
+    let base = Uint256::from(slot.tracked) * Uint256::from(cfg.vesting_epochs);
+    let pace = base + Uint256::from(slot.extra) * Uint256::from(term);
+    let epochs = (base * Uint256::from(term) + pace - Uint256::one()) / pace;
+    // Never above `term`, which is a u64.
+    Uint128::try_from(epochs).map(|n| n.u128() as u64).unwrap_or(term).clamp(1, term)
 }
 
 /// Delivery address: not the market itself (coins would be stuck forever) and not the slot vault.
@@ -231,6 +261,7 @@ fn create_slots(deps: DepsMut, env: Env, info: MessageInfo, epochs: Vec<u64>, ra
     let current = gonka::current_epoch(&deps.querier)?;
     let mut next_id = NEXT_ID.load(deps.storage)?;
     let mut msgs: Vec<CosmosMsg> = vec![];
+    let mut ids: Vec<String> = vec![];
     for epoch in epochs {
         if epoch <= current {
             return Err(ContractError::EpochNotFuture { epoch });
@@ -277,10 +308,14 @@ fn create_slots(deps: DepsMut, env: Env, info: MessageInfo, epochs: Vec<u64>, ra
         };
         SLOTS.save(deps.storage, next_id, &slot)?;
         MINER_SLOTS.save(deps.storage, (&info.sender, epoch), &next_id)?;
+        ids.push(next_id.to_string());
         next_id += 1;
     }
     NEXT_ID.save(deps.storage, &next_id)?;
-    Ok(Response::new().add_messages(msgs).add_attribute("action", "create_slots"))
+    Ok(Response::new()
+        .add_messages(msgs)
+        .add_attribute("action", "create_slots")
+        .add_attribute("slot_ids", ids.join(",")))
 }
 
 fn activate(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
@@ -302,7 +337,7 @@ fn activate(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
     if slot.tracked.is_zero() {
         return Err(ContractError::NothingLocked);
     }
-    // The sellable base and its term are fixed here for good. Everything locked now unlocks
+    // The sellable base and the latest epoch it can last to are fixed here for good. Everything locked now unlocks
     // within `vesting_epochs`, whenever it arrived, so the term can only be overstated.
     slot.activated_epoch = Some(current);
     slot.end_epoch = current + cfg.vesting_epochs;
@@ -328,30 +363,48 @@ fn set_rate(deps: DepsMut, info: MessageInfo, slot_id: u64, rate_ppm: u32) -> Re
     // Sold shares are already paid for and do not depend on the rate: only the remainder is repriced.
     slot.rate_ppm = rate_ppm;
     SLOTS.save(deps.storage, slot_id, &slot)?;
-    Ok(Response::new().add_attribute("action", "set_rate"))
+    Ok(Response::new()
+        .add_attribute("action", "set_rate")
+        .add_attribute("slot_id", slot_id.to_string())
+        .add_attribute("rate_ppm", rate_ppm.to_string()))
 }
 
 fn set_for_sale(deps: DepsMut, info: MessageInfo, slot_id: u64, for_sale: bool) -> Res {
     let mut slot = load_own_slot(deps.as_ref(), &info, slot_id)?;
     slot.for_sale = for_sale;
     SLOTS.save(deps.storage, slot_id, &slot)?;
-    Ok(Response::new().add_attribute("action", "set_for_sale"))
+    Ok(Response::new()
+        .add_attribute("action", "set_for_sale")
+        .add_attribute("slot_id", slot_id.to_string())
+        .add_attribute("for_sale", for_sale.to_string()))
 }
 
-fn withdraw_unsold(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
+fn withdraw_unsold(deps: DepsMut, info: MessageInfo, slot_id: u64, limit: Option<Uint128>) -> Res {
     let cfg = CONFIG.load(deps.storage)?;
     let mut slot = load_own_slot(deps.as_ref(), &info, slot_id)?;
     sync(deps.as_ref(), &cfg, &mut slot)?;
     settle_miner(&mut slot);
-    let amount = slot.miner_pending;
+    let amount = limit.unwrap_or(slot.miner_pending).min(slot.miner_pending);
     if amount.is_zero() {
         return Err(ContractError::NothingToPay);
     }
-    slot.miner_pending = Uint128::zero();
+    slot.miner_pending -= amount;
     slot.undistributed -= amount;
     SLOTS.save(deps.storage, slot_id, &slot)?;
-    let pay = vault_pay(&slot, &cfg.denom, vec![Payout { to: slot.miner.to_string(), amount }])?;
-    Ok(Response::new().add_message(pay).add_attribute("action", "withdraw_unsold").add_attribute("amount", amount))
+    let mut payouts = vec![Payout { to: slot.miner.to_string(), amount }];
+    // A vault can hold coins it cannot send yet (a frozen vesting account handed over to it).
+    // They are booked like any unlock, so the miner could withdraw the few spendable coins
+    // before the buyers. The vault therefore also sends itself everything still owed: if that
+    // much is not spendable, the whole withdrawal fails.
+    if slot.sold_shares > 0 && !slot.undistributed.is_zero() {
+        payouts.push(Payout { to: slot.vault.to_string(), amount: slot.undistributed });
+    }
+    let pay = vault_pay(&slot, &cfg.denom, payouts)?;
+    Ok(Response::new()
+        .add_message(pay)
+        .add_attribute("action", "withdraw_unsold")
+        .add_attribute("slot_id", slot_id.to_string())
+        .add_attribute("amount", amount))
 }
 
 // ───────────────────────── buyer ─────────────────────────
@@ -415,7 +468,7 @@ fn buy(
     if locked.is_zero() {
         return Err(ContractError::NothingLocked);
     }
-    let n = remaining_epochs(&slot, gonka::current_epoch(&deps.querier)?);
+    let n = remaining_epochs(&cfg, &slot, gonka::current_epoch(&deps.querier)?);
     let price = pricing::price(locked, n, slot.rate_ppm, shares);
 
     let (interface_recipient, interface_amount) = purchase_interface_fee(deps.as_ref(), &env, &slot, price, interface_fee)?;
@@ -452,8 +505,14 @@ fn buy(
     }
 
     let key = (slot_id, &info.sender);
+    let delivery = recipient.map(|r| delivery_address(deps.as_ref(), &env, &slot, &r)).transpose()?;
     let mut pos = match POSITIONS.may_load(deps.storage, key)? {
         Some(mut p) => {
+            // The address covers the whole share: a purchase "for a friend" would also hand
+            // over everything the buyer already holds here, accrued coins included.
+            if delivery.is_some_and(|d| d != p.recipient) {
+                return Err(ContractError::RecipientDiffers { saved: p.recipient.to_string() });
+            }
             settle_position(&slot, &mut p);
             p
         }
@@ -464,16 +523,13 @@ fn buy(
                 shares: 0,
                 acc: slot.acc,
                 pending: Uint128::zero(),
-                recipient: info.sender.clone(),
+                recipient: delivery.unwrap_or_else(|| info.sender.clone()),
                 auto: true,
                 paid: Uint128::zero(),
                 received: Uint128::zero(),
             }
         }
     };
-    if let Some(r) = recipient {
-        pos.recipient = delivery_address(deps.as_ref(), &env, &slot, &r)?;
-    }
     pos.shares += shares;
     pos.paid += total;
     slot.sold_shares += shares;
@@ -505,6 +561,7 @@ fn buy(
         // Everything the trade feed needs is in the event itself: the history can be rebuilt
         // from the chain without this service and without querying past blocks.
         .add_attribute("buyer", info.sender)
+        .add_attribute("recipient", pos.recipient)
         .add_attribute("miner", slot.miner)
         .add_attribute("epoch", slot.epoch.to_string())
         .add_attribute("nominal", nominal)
@@ -530,27 +587,39 @@ fn set_delivery(
         pos.auto = a;
     }
     POSITIONS.save(deps.storage, key, &pos)?;
-    Ok(Response::new().add_attribute("action", "set_delivery"))
+    Ok(Response::new()
+        .add_attribute("action", "set_delivery")
+        .add_attribute("slot_id", slot_id.to_string())
+        .add_attribute("holder", info.sender)
+        .add_attribute("recipient", pos.recipient)
+        .add_attribute("auto", pos.auto.to_string()))
 }
 
-fn claim(deps: DepsMut, info: MessageInfo, slot_id: u64) -> Res {
+fn claim(deps: DepsMut, info: MessageInfo, slot_id: u64, limit: Option<Uint128>) -> Res {
     let cfg = CONFIG.load(deps.storage)?;
     let mut slot = SLOTS.load(deps.storage, slot_id)?;
     let key = (slot_id, &info.sender);
     let mut pos = POSITIONS.may_load(deps.storage, key)?.ok_or(ContractError::NoPosition)?;
     sync(deps.as_ref(), &cfg, &mut slot)?;
     settle_position(&slot, &mut pos);
-    let amount = pos.pending;
+    let amount = limit.unwrap_or(pos.pending).min(pos.pending);
+    let res = Response::new()
+        .add_attribute("action", "claim")
+        .add_attribute("slot_id", slot_id.to_string())
+        .add_attribute("holder", info.sender.to_string())
+        .add_attribute("amount", amount);
+    // Not an error: anyone can call Distribute first, and that must not cancel the buyer's
+    // claims from other slots signed in the same transaction.
     if amount.is_zero() {
-        return Err(ContractError::NothingToPay);
+        return Ok(res);
     }
-    pos.pending = Uint128::zero();
+    pos.pending -= amount;
     pos.received += amount;
     slot.undistributed -= amount;
     POSITIONS.save(deps.storage, key, &pos)?;
     SLOTS.save(deps.storage, slot_id, &slot)?;
     let pay = vault_pay(&slot, &cfg.denom, vec![Payout { to: pos.recipient.to_string(), amount }])?;
-    Ok(Response::new().add_message(pay).add_attribute("action", "claim").add_attribute("amount", amount))
+    Ok(res.add_message(pay))
 }
 
 // ───────────────────────── distribution ─────────────────────────
@@ -655,7 +724,9 @@ pub fn reply(deps: DepsMut, _env: Env, msg: Reply) -> Res {
     Ok(Response::new()
         .add_attribute("action", "delivery_failed")
         .add_attribute("slot_id", d.slot_id.to_string())
-        .add_attribute("holder", d.holder))
+        .add_attribute("holder", d.holder)
+        // `delivered` of the `distribute` event was counted before the transfer: subtract this.
+        .add_attribute("amount", d.amount))
 }
 
 // ───────────────────────── queries ─────────────────────────
@@ -716,7 +787,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             if locked.is_zero() {
                 return Err(StdError::generic_err(ContractError::NothingLocked.to_string()));
             }
-            let remaining = remaining_epochs(&slot, gonka::current_epoch(&deps.querier)?);
+            let remaining = remaining_epochs(&cfg, &slot, gonka::current_epoch(&deps.querier)?);
             let price = pricing::price(locked, remaining, slot.rate_ppm, shares);
             let (_, interface_amount) = purchase_interface_fee(deps, &env, &slot, price, interface_fee)?;
             let protocol_fee = pricing::fee(price, cfg.fee_bps, cfg.fee_min);
@@ -747,7 +818,7 @@ fn slot_view(deps: Deps, cfg: &Config, mut slot: Slot, current_epoch: u64) -> St
     settle_miner(&mut slot);
     // The sellable base of the slot; vesting that arrived after it was opened is in `slot.extra`.
     let locked = slot.tracked;
-    let remaining = if slot.activated_epoch.is_some() { remaining_epochs(&slot, current_epoch) } else { cfg.vesting_epochs };
+    let remaining = if slot.activated_epoch.is_some() { remaining_epochs(cfg, &slot, current_epoch) } else { cfg.vesting_epochs };
     Ok(SlotResponse {
         current_epoch,
         locked,

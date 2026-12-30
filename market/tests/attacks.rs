@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use cosmwasm_std::Uint128;
+use cosmwasm_std::{Addr, Uint128};
 use gnk_slot_market::contract::MIN_BUY_SHARES;
 use gnk_slot_market::error::ContractError;
 use gnk_slot_market::msg::{ExecuteMsg, InterfaceFee, QueryMsg};
@@ -34,7 +34,7 @@ fn play(w: &mut World, id: u64, moves: usize) {
         w.mint(&vault, 91 * GNK);
     }
     if moves & 4 != 0 {
-        let _ = w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0);
+        let _ = w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0);
     }
     if moves & 8 != 0 {
         w.next_epoch();
@@ -106,9 +106,10 @@ fn dust_sent_to_the_vault_can_only_make_an_exact_purchase_fail() {
 }
 
 #[test]
-fn a_reward_landing_between_the_quote_and_the_purchase_changes_nothing() {
-    // The term and the volume on sale are fixed when the slot is opened, so a reward of any
-    // size routed to the vault after the quote cannot stretch the wait or change the price.
+fn a_reward_landing_between_the_quote_and_the_purchase_never_settles_above_the_quote() {
+    // A reward routed to the vault after the quote speeds up the coins on sale, so their price
+    // can only rise and their term can only shrink. A small reward changes neither; a large
+    // one makes the signed purchase fail at `max_price`, and a fresh quote settles.
     for late in [GNK / 1000, 11 * GNK, 50_000 * GNK] {
         let mut w = World::new();
         let id = w.connect(START_EPOCH + 1, 5000);
@@ -124,6 +125,19 @@ fn a_reward_landing_between_the_quote_and_the_purchase_changes_nothing() {
         assert_eq!((q.remaining_epochs, q.nominal.u128()), (10, 100 * GNK));
         let vault = w.vault(id);
         w.add_vesting(&vault, late);
+        let fresh = w.quote(id, TOTAL).unwrap();
+        assert_eq!(fresh.nominal, q.nominal);
+        assert!(fresh.remaining_epochs <= q.remaining_epochs && fresh.price >= q.price);
+        assert!(fresh.price.u128() <= w.exact_value(id) + 1);
+        let q = if late < 100 * GNK {
+            assert_eq!(fresh, q);
+            q
+        } else {
+            let before = w.balance(&buyer);
+            assert!(matches!(w.fail(&buyer, guarded_buy(id, TOTAL, &q), q.total.u128()), ContractError::PriceAboveMax { .. }));
+            assert_eq!(w.balance(&buyer), before);
+            fresh
+        };
         let res = w.run(&buyer, guarded_buy(id, TOTAL, &q), q.total.u128()).unwrap();
         assert_eq!(buy_attr(&res, "nominal"), q.nominal.u128());
         assert_eq!(buy_attr(&res, "remaining_epochs"), q.remaining_epochs as u128);
@@ -132,7 +146,7 @@ fn a_reward_landing_between_the_quote_and_the_purchase_changes_nothing() {
         for _ in 0..q.remaining_epochs {
             w.next_epoch();
         }
-        w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).unwrap();
+        w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0).unwrap();
         let got = w.position(&buyer, id).position.received.u128();
         assert!(got + 1000 >= q.nominal.u128(), "late reward {late}: buyer got {got}");
         w.check_books(id, &[buyer]);
@@ -162,7 +176,8 @@ fn two_rewards_in_one_unsold_vault_cannot_understate_the_term() {
     w.add_vesting(&vault, 100 * GNK);
     w.distribute(id);
     let slot = w.slot(id);
-    assert_eq!((slot.remaining_epochs, slot.slot.extra.u128()), (80, 100 * GNK));
+    // 888.9 GNK over 80 epochs plus 100 GNK over 180: the base is paid within 77 epochs.
+    assert_eq!((slot.remaining_epochs, slot.slot.extra.u128()), (77, 100 * GNK));
     for _ in 0..90 {
         w.next_epoch();
         w.check_term(id);
@@ -183,7 +198,7 @@ fn two_rewards_in_one_unsold_vault_cannot_understate_the_term() {
     for _ in 0..90 {
         w.next_epoch();
     }
-    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0).unwrap();
+    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0).unwrap();
     assert_eq!(w.balance(&miner), 2100 * GNK);
 }
 
@@ -199,10 +214,10 @@ fn a_buyer_of_a_slot_with_a_late_reward_is_paid_within_the_term() {
     }
     w.add_vesting(&vault, 3000 * GNK);
     let q = w.buy_guarded(&buyer, id, TOTAL).unwrap();
-    assert_eq!((q.remaining_epochs, q.nominal.u128()), (80, 444_444_444_400));
+    assert_eq!((q.remaining_epochs, q.nominal.u128()), (20, 444_444_444_400));
     for epoch in 1..=q.remaining_epochs as u128 {
         w.next_epoch();
-        w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).ok();
+        w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0).ok();
         let got = w.position(&buyer, id).position.received.u128();
         let even = q.nominal.u128() * epoch / q.remaining_epochs as u128;
         assert!(got + 1000 >= even, "epoch {epoch}: {got} received, an even payout gives {even}");
@@ -243,17 +258,20 @@ fn the_term_on_sale_is_never_shorter_than_the_real_wait() {
             match rng.range(0, 6) {
                 0 => w.add_vesting(&vault, rng.range(1, 3000) as u128 * GNK / 7),
                 1 => w.send(&other, &vault, rng.range(1, 40_000) as u128 * GNK / 1000),
-                2 => { let _ = w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0); }
+                2 => { let _ = w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0); }
                 3 => w.exec(&miner, ExecuteMsg::SetRate { slot_id: id, rate_ppm: rng.range(0, 5000) as u32 }, 0).unwrap(),
                 4 => {
                     if w.buy_guarded(&buyer, id, rng.range(1, 300) as u32 * 1000).is_ok() {
                         sales += 1;
                     }
                 }
-                5 => { let _ = w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0); }
+                5 => { let _ = w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0); }
                 _ => w.distribute(id),
             }
             w.check_term(id);
+            // The buyer never pays more than the real schedule of the coins is worth.
+            let (price, exact) = (w.slot(id).full_price.u128(), w.exact_value(id));
+            assert!(price <= exact + 1, "priced at {price}, worth {exact}");
             w.check_books(id, &[buyer.clone()]);
             assert_eq!(w.slot(id).slot.end_epoch, end, "the term moved after the slot was opened");
         }
@@ -282,15 +300,15 @@ fn known_limit_opening_before_the_reward_keeps_it_off_sale() {
     for _ in 0..VESTING {
         w.next_epoch();
     }
-    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0).unwrap();
+    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0).unwrap();
     assert_eq!(w.balance(&miner), 1000 * GNK + 1000);
 }
 
 #[test]
 fn coins_sent_to_an_unsold_open_slot_cost_the_sender_what_they_take_off_sale() {
     // Free coins are booked as an unlock of the volume on sale. A sender can shrink it only
-    // coin for coin, as a gift to the miner; the price of every remaining coin is the same
-    // and a purchase signed before it is rejected instead of settling for fewer coins.
+    // coin for coin, as a gift to the miner. The coins left on sale are those the network
+    // unlocks first, so they wait less and cost what that shorter wait is worth. A purchase signed before it is rejected instead of settling for fewer coins.
     let mut w = World::new();
     let id = w.open_slot();
     let (miner, buyer, other, vault) = (w.miner.clone(), w.buyer.clone(), w.other.clone(), w.vault(id));
@@ -298,17 +316,19 @@ fn coins_sent_to_an_unsold_open_slot_cost_the_sender_what_they_take_off_sale() {
     w.send(&other, &vault, 300 * GNK);
     let slot = w.slot(id);
     assert_eq!((slot.locked.u128(), slot.miner_claimable.u128()), (700 * GNK, 300 * GNK));
-    assert_eq!(slot.remaining_epochs, q.remaining_epochs);
+    assert_eq!((q.remaining_epochs, slot.remaining_epochs), (180, 126));
+    w.check_term(id);
     assert!(matches!(w.fail(&buyer, guarded_buy(id, TOTAL, &q), q.total.u128()), ContractError::NominalBelowMin { .. }));
     assert_eq!(w.balance(&buyer), 10_000 * GNK);
     let fresh = w.quote(id, TOTAL).unwrap();
-    assert_eq!(fresh.price.u128() * 1_000_000 / fresh.nominal.u128(), q.price.u128() * 1_000_000 / q.nominal.u128());
-    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0).unwrap();
+    assert!(fresh.price.u128() * q.nominal.u128() > q.price.u128() * fresh.nominal.u128());
+    assert!(fresh.price.u128() <= w.exact_value(id) + 1);
+    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0).unwrap();
     assert_eq!(w.balance(&miner), 300 * GNK);
 }
 
 #[test]
-fn plain_coins_of_any_size_never_move_the_term_or_the_price_of_a_coin() {
+fn plain_coins_of_any_size_never_lengthen_the_term_or_overprice_a_coin() {
     for amount in [1, GNK, 500 * GNK, 5000 * GNK] {
         let mut w = World::new();
         let id = w.open_slot();
@@ -320,12 +340,11 @@ fn plain_coins_of_any_size_never_move_the_term_or_the_price_of_a_coin() {
         w.send(&other, &vault, amount);
         w.distribute(id);
         let after = w.slot(id);
-        assert_eq!(after.remaining_epochs, before.remaining_epochs, "coins {amount}");
+        assert!(after.remaining_epochs <= before.remaining_epochs, "coins {amount}");
+        assert_eq!(after.slot.end_epoch, before.slot.end_epoch);
+        w.check_term(id);
         assert_eq!(after.locked.u128(), before.locked.u128().saturating_sub(amount));
-        if amount < before.locked.u128() / 2 {
-            let per_coin = |s: &gnk_slot_market::msg::SlotResponse| s.full_price.u128() * 1_000_000 / s.locked.u128();
-            assert!(per_coin(&after).abs_diff(per_coin(&before)) <= 1, "coins {amount}");
-        }
+        assert!(after.full_price.u128() <= w.exact_value(id) + 1, "coins {amount}");
     }
 }
 
@@ -394,15 +413,15 @@ fn nothing_the_miner_does_after_the_sale_takes_or_delays_a_buyer_coin() {
                 match rng.range(0, 6) {
                     0 => w.send(&other, &vault, rng.range(1, 20) as u128 * GNK),
                     1 => w.add_vesting(&vault, rng.range(1, 400) as u128 * GNK),
-                    2 => { let _ = w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0); }
+                    2 => { let _ = w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0); }
                     3 => w.exec(&miner, ExecuteMsg::SetRate { slot_id: id, rate_ppm: rng.range(0, 5555) as u32 }, 0).unwrap(),
                     4 => w.exec(&miner, ExecuteMsg::SetForSale { slot_id: id, for_sale: epoch % 2 == 0 }, 0).unwrap(),
                     5 => { let _ = w.buy(&other, id, MIN_BUY_SHARES, 100 * GNK); }
                     _ => w.distribute(id),
                 }
-                let _ = w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0);
+                let _ = w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0);
             }
-            let _ = w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0);
+            let _ = w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0);
             received.push(w.position(&buyer, id).position.received.u128());
             w.check_books(id, &[buyer.clone(), other.clone()]);
         }
@@ -432,7 +451,7 @@ fn a_network_penalty_is_taken_from_the_miner_part_first() {
     for _ in 0..VESTING + 2 {
         w.next_epoch();
     }
-    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).unwrap();
+    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0).unwrap();
     // 20% of 1300 GNK = 260 GNK is below the miner's 300 GNK cushion: the buyer is whole.
     let got = w.position(&buyer, id).position.received.u128();
     assert!(got >= q.nominal.u128() - 1000, "buyer got {got} of {}", q.nominal);
@@ -449,13 +468,13 @@ fn strangers_cannot_run_a_slot_or_collect_from_it() {
     for msg in [
         ExecuteMsg::SetRate { slot_id: id, rate_ppm: 0 },
         ExecuteMsg::SetForSale { slot_id: id, for_sale: false },
-        ExecuteMsg::WithdrawUnsold { slot_id: id },
+        ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None },
         ExecuteMsg::Activate { slot_id: id },
     ] {
         assert_eq!(w.fail(&other, msg.clone(), 0), ContractError::NotMiner);
         assert_eq!(w.fail(&buyer, msg, 0), ContractError::NotMiner);
     }
-    assert_eq!(w.fail(&other, ExecuteMsg::Claim { slot_id: id }, 0), ContractError::NoPosition);
+    assert_eq!(w.fail(&other, ExecuteMsg::Claim { slot_id: id, amount: None }, 0), ContractError::NoPosition);
     let hijack = ExecuteMsg::SetDelivery { slot_id: id, recipient: Some(other.to_string()), auto: None };
     assert_eq!(w.fail(&other, hijack, 0), ContractError::NoPosition);
     // The vault itself answers only to the market.
@@ -527,7 +546,7 @@ fn odd_cursors_and_limits_do_no_harm() {
     }
     assert!(w.exec(&keeper, ExecuteMsg::Distribute { slot_id: id, start_after: Some("nonsense".into()), limit: None }, 0).is_err());
     assert!(w.exec(&keeper, ExecuteMsg::Distribute { slot_id: 999, start_after: None, limit: None }, 0).is_err());
-    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).unwrap();
+    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0).unwrap();
     // Whatever the cursors skipped or delivered, the buyer ends with exactly what was owed.
     assert_eq!(w.position(&buyer, id).position.received.u128(), owed);
 }
@@ -553,11 +572,11 @@ fn a_recipient_that_cannot_be_paid_keeps_every_coin_claimable() {
     let paid_to_other = w.position(&other, id).position.received.u128();
     assert!(pos.claimable.u128() >= paid_to_other && pos.claimable.u128() <= paid_to_other + 3);
     // A direct claim to the same address fails as a whole; a working address gets it all.
-    assert!(w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).is_err());
+    assert!(w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0).is_err());
     let fixed = ExecuteMsg::SetDelivery { slot_id: id, recipient: Some(buyer.to_string()), auto: Some(true) };
     w.exec(&buyer, fixed, 0).unwrap();
     let before = w.balance(&buyer);
-    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).unwrap();
+    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0).unwrap();
     assert_eq!(w.balance(&buyer) - before, pos.claimable.u128());
 }
 
@@ -582,7 +601,7 @@ fn delivery_into_another_slot_vault_is_only_a_gift_to_that_slot() {
         w.distribute(first);
         w.check_books(second, &[other.clone()]);
     }
-    w.exec(&other, ExecuteMsg::Claim { slot_id: second }, 0).unwrap();
+    w.exec(&other, ExecuteMsg::Claim { slot_id: second, amount: None }, 0).unwrap();
     assert!(w.position(&other, second).position.received.u128() >= q.nominal.u128() - 1000);
     // The market and the slot's own vault are refused: coins would be stuck there.
     for bad in [w.market.to_string(), w.vault(first).to_string()] {
@@ -697,7 +716,7 @@ fn coins_and_vesting_parked_on_a_future_vault_address_change_nothing() {
     assert_eq!(w.fail(&miner, ExecuteMsg::Activate { slot_id: id }, 0), ContractError::EpochNotEnded { epoch });
     assert_eq!(w.fail(&other, ExecuteMsg::Activate { slot_id: id }, 0), ContractError::NotMiner);
     // The parked coins are the miner's: nobody bought anything.
-    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0).unwrap();
+    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0).unwrap();
     assert_eq!(w.balance(&miner), 5 * GNK);
     w.check_books(id, &[]);
 }
@@ -766,7 +785,7 @@ fn amounts_far_above_the_supply_do_not_overflow() {
         w.next_epoch();
     }
     w.distribute(id);
-    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id }, 0).unwrap();
+    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0).unwrap();
     assert!(w.position(&buyer, id).position.received.u128() >= q.nominal.u128() - 1000);
     w.check_books(id, &[buyer]);
 }
@@ -787,8 +806,8 @@ fn a_slot_of_a_few_ngonka_still_adds_up() {
     for _ in 0..VESTING + 1 {
         w.next_epoch();
     }
-    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id }, 0).unwrap();
-    w.exec(&other, ExecuteMsg::Claim { slot_id: id }, 0).unwrap();
+    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0).unwrap();
+    w.exec(&other, ExecuteMsg::Claim { slot_id: id, amount: None }, 0).unwrap();
     let paid_out = w.position(&buyer, id).position.received.u128() + w.position(&other, id).position.received.u128();
     assert!(paid_out <= 181 && paid_out >= 179, "paid out {paid_out}");
     assert!(w.balance(&w.vault(id)) <= 2);
@@ -811,4 +830,233 @@ fn the_highest_rate_at_the_longest_term_still_has_a_price() {
         w.next_epoch();
     }
     assert_eq!(w.quote(id, TOTAL).unwrap().remaining_epochs, 1);
+}
+
+// ───────────── 8. Points of the third-party review closed in v4.1 ─────────────
+
+#[test]
+fn a_late_reward_does_not_make_the_rest_of_the_slot_cheap() {
+    // Another reward in the vault of an open slot speeds up the coins on sale. Their price
+    // follows: the miner no longer gives away a discount for a wait that does not happen, and
+    // the buyer never pays more than the real schedule is worth.
+    for (rate, late, most_lost_ppm) in [(1105, 1000, 10_000), (1105, 9000, 10_000), (5524, 1000, 50_000), (5524, 9000, 50_000)] {
+        let mut w = World::new();
+        let id = w.open_slot();
+        let (miner, vault) = (w.miner.clone(), w.vault(id));
+        w.exec(&miner, ExecuteMsg::SetRate { slot_id: id, rate_ppm: rate }, 0).unwrap();
+        w.add_vesting(&vault, late * GNK);
+        for _ in 0..VESTING {
+            let view = w.slot(id);
+            let (price, exact) = (view.full_price.u128(), w.exact_value(id));
+            assert!(price <= exact + 1, "overpriced: {price} for {exact}");
+            assert!((exact - price.min(exact)) * 1_000_000 <= exact * most_lost_ppm, "rate {rate}, late {late}: {price} for {exact}");
+            w.check_term(id);
+            w.next_epoch();
+        }
+    }
+}
+
+#[test]
+fn unknown_fields_are_an_error_in_every_message() {
+    let ok = r#"{"buy":{"slot_id":1,"shares":1000,"max_price":"1","min_rate_ppm":5,"min_nominal":"7"}}"#;
+    assert!(cosmwasm_std::from_json::<ExecuteMsg>(ok).is_ok());
+    for bad in [
+        r#"{"buy":{"slot_id":1,"shares":1000,"max_price":"1","min_rate":5}}"#,
+        r#"{"buy":{"slot_id":1,"shares":1000,"max_price":"1","min_nominals":"7"}}"#,
+        r#"{"buy":{"slot_id":1,"shares":1000,"max_price":"1","interface_fee":{"recipient":"a","bps":1,"rate":2}}}"#,
+        r#"{"claim":{"slot_id":1,"limit":"5"}}"#,
+        r#"{"withdraw_unsold":{"slot_id":1,"max":"5"}}"#,
+        r#"{"set_for_sale":{"slot_id":1,"for_sale":true,"rate_ppm":1}}"#,
+    ] {
+        assert!(cosmwasm_std::from_json::<ExecuteMsg>(bad).is_err(), "accepted {bad}");
+    }
+    assert!(cosmwasm_std::from_json::<QueryMsg>(r#"{"config":{}}"#).is_ok());
+    assert!(cosmwasm_std::from_json::<QueryMsg>(r#"{"quote":{"slot_id":1,"shares":1000}}"#).is_ok());
+    assert!(cosmwasm_std::from_json::<QueryMsg>(r#"{"quote":{"slot_id":1,"shares":1000,"fee":1}}"#).is_err());
+}
+
+#[test]
+fn coins_attached_to_anything_but_a_purchase_are_returned() {
+    let mut w = World::new();
+    let id = w.open_slot();
+    let (miner, buyer) = (w.miner.clone(), w.buyer.clone());
+    w.buy_guarded(&buyer, id, 500_000).unwrap();
+    w.next_epoch();
+    w.mint(&miner, GNK);
+    let held = (w.balance(&miner), w.balance(&buyer));
+    let own = w.chain.borrow().epoch + 1;
+    for msg in [
+        ExecuteMsg::CreateSlots { epochs: vec![own], rate_ppm: 0 },
+        ExecuteMsg::Activate { slot_id: id },
+        ExecuteMsg::SetRate { slot_id: id, rate_ppm: 1 },
+        ExecuteMsg::SetForSale { slot_id: id, for_sale: false },
+        ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None },
+    ] {
+        assert_eq!(w.fail(&miner, msg, GNK), ContractError::FundsNotAccepted);
+    }
+    for msg in [
+        ExecuteMsg::SetDelivery { slot_id: id, recipient: None, auto: Some(false) },
+        ExecuteMsg::Claim { slot_id: id, amount: None },
+        ExecuteMsg::Distribute { slot_id: id, start_after: None, limit: None },
+    ] {
+        assert_eq!(w.fail(&buyer, msg, GNK), ContractError::FundsNotAccepted);
+    }
+    assert_eq!((w.balance(&miner), w.balance(&buyer)), held);
+    assert_eq!(w.balance(&w.market), 0);
+}
+
+#[test]
+fn a_further_purchase_cannot_redirect_the_share_already_held() {
+    let mut w = World::new();
+    let id = w.open_slot();
+    let (buyer, other) = (w.buyer.clone(), w.other.clone());
+    let to = |w: &World, r: Option<&Addr>| match guarded_buy(id, 100_000, &w.quote(id, 100_000).unwrap()) {
+        ExecuteMsg::Buy { slot_id, shares, max_price, interface_fee, min_rate_ppm, min_nominal, .. } =>
+            ExecuteMsg::Buy { slot_id, shares, max_price, recipient: r.map(|a| a.to_string()), interface_fee, min_rate_ppm, min_nominal },
+        _ => unreachable!(),
+    };
+    // The first purchase names any address; the event states it.
+    let msg = to(&w, Some(&buyer));
+    let res = w.run(&buyer, msg, 200 * GNK).unwrap();
+    assert!(res.events.iter().flat_map(|e| e.attributes.iter()).any(|a| a.key == "recipient" && a.value == buyer.as_str()));
+    w.next_epoch();
+    // "For a friend" would hand over the coins already accrued too: refused, nothing moves.
+    let before = w.balance(&buyer);
+    let msg = to(&w, Some(&other));
+    assert_eq!(w.fail(&buyer, msg, 200 * GNK), ContractError::RecipientDiffers { saved: buyer.to_string() });
+    assert_eq!(w.balance(&buyer), before);
+    // The saved address, or none, is accepted; SetDelivery is the way to change it.
+    for r in [Some(&buyer), None] {
+        let msg = to(&w, r);
+        w.exec(&buyer, msg, 200 * GNK).unwrap();
+    }
+    w.exec(&buyer, ExecuteMsg::SetDelivery { slot_id: id, recipient: Some(other.to_string()), auto: None }, 0).unwrap();
+    let msg = to(&w, None);
+    w.exec(&buyer, msg, 200 * GNK).unwrap();
+    let pos = w.position(&buyer, id).position;
+    assert_eq!((pos.shares, pos.recipient), (400_000, other));
+}
+
+#[test]
+fn a_claim_with_nothing_to_pay_does_not_cancel_the_others() {
+    let mut w = World::new();
+    let first = w.open_slot();
+    let second = w.connect(START_EPOCH + 3, 1000);
+    w.next_epoch();
+    w.next_epoch();
+    w.claim_reward(START_EPOCH + 3, 1000 * GNK);
+    let (miner, buyer) = (w.miner.clone(), w.buyer.clone());
+    w.exec(&miner, ExecuteMsg::Activate { slot_id: second }, 0).unwrap();
+    for id in [first, second] {
+        w.buy_guarded(&buyer, id, TOTAL).unwrap();
+    }
+    w.next_epoch();
+    // Someone distributes one of the slots right before the buyer's transaction executes.
+    w.distribute(first);
+    let before = w.balance(&buyer);
+    let msgs = [first, second].map(|slot_id| {
+        cosmwasm_std::WasmMsg::Execute {
+            contract_addr: w.market.to_string(),
+            msg: cosmwasm_std::to_json_binary(&ExecuteMsg::Claim { slot_id, amount: None }).unwrap(),
+            funds: vec![],
+        }.into()
+    });
+    w.app.execute_multi(buyer.clone(), msgs.to_vec()).unwrap();
+    assert!(w.balance(&buyer) - before >= 5 * GNK);
+    // An empty claim creates nothing: no position, no coins.
+    let stranger = w.actor("nobody", 0);
+    assert_eq!(w.fail(&stranger, ExecuteMsg::Claim { slot_id: first, amount: None }, 0), ContractError::NoPosition);
+}
+
+#[test]
+fn partial_payouts_add_up_and_never_exceed_what_is_accrued() {
+    let mut w = World::new();
+    let id = w.open_slot();
+    let (miner, buyer) = (w.miner.clone(), w.buyer.clone());
+    w.buy_guarded(&buyer, id, 400_000).unwrap();
+    for _ in 0..10 {
+        w.next_epoch();
+    }
+    let (owed, own) = (w.position(&buyer, id).claimable.u128(), w.slot(id).miner_claimable.u128());
+    let (b0, m0) = (w.balance(&buyer), w.balance(&miner));
+    for amount in [0, 1, GNK, u128::MAX, u128::MAX] {
+        w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: Some(Uint128::new(amount)) }, 0).unwrap();
+        w.check_books(id, &[buyer.clone()]);
+    }
+    assert_eq!(w.balance(&buyer) - b0, owed);
+    assert_eq!(w.position(&buyer, id).position.received.u128(), owed);
+    for amount in [1, GNK, u128::MAX] {
+        w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: Some(Uint128::new(amount)) }, 0).unwrap();
+        w.check_books(id, &[buyer.clone()]);
+    }
+    assert_eq!(w.balance(&miner) - m0, own);
+    assert_eq!(w.fail(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0), ContractError::NothingToPay);
+}
+
+#[test]
+fn a_frozen_account_on_a_vault_no_longer_locks_the_coins_that_can_be_sent() {
+    // The network lets some vesting accounts be handed over with their frozen coins. The
+    // market sees them as unlocked while the vault cannot send them.
+    let mut w = World::new();
+    let id = w.open_slot();
+    let (miner, buyer, vault) = (w.miner.clone(), w.buyer.clone(), w.vault(id));
+    w.buy_guarded(&buyer, id, 500_000).unwrap();
+    let (b0, m0) = (w.balance(&buyer), w.balance(&miner));
+    let frozen = 5000 * GNK;
+    w.mint(&vault, frozen);
+    w.frozen.borrow_mut().insert(vault.to_string(), frozen);
+    for _ in 0..18 {
+        w.next_epoch();
+    }
+    // 100 GNK really unlocked; the books promise the buyer all 500 at once.
+    let spendable = w.balance(&vault) - frozen;
+    assert_eq!(w.position(&buyer, id).claimable.u128(), 500 * GNK);
+    assert!(w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }, 0).is_err());
+    // The miner cannot take the spendable coins ahead of the buyer, whatever the amount.
+    for amount in [None, Some(Uint128::new(spendable)), Some(Uint128::one())] {
+        assert!(w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount }, 0).is_err());
+    }
+    assert_eq!(w.balance(&miner), m0);
+    // The buyer takes what the vault can send now, and the rest as it unlocks.
+    w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount: Some(Uint128::new(spendable)) }, 0).unwrap();
+    assert_eq!(w.balance(&buyer) - b0, spendable);
+    for _ in 0..80 {
+        w.next_epoch();
+        let amount = Some(Uint128::new(w.balance(&vault) - frozen));
+        w.exec(&buyer, ExecuteMsg::Claim { slot_id: id, amount }, 0).unwrap();
+        w.check_books(id, &[buyer.clone()]);
+    }
+    // Paid in full well before the slot's own term ran out.
+    assert_eq!(w.balance(&buyer) - b0, 500 * GNK);
+    // Once everything has thawed the miner collects the rest, the foreign coins included.
+    for _ in 0..VESTING {
+        w.next_epoch();
+    }
+    w.frozen.borrow_mut().clear();
+    w.exec(&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }, 0).unwrap();
+    assert_eq!(w.balance(&miner) - m0, 500 * GNK + frozen);
+}
+
+#[test]
+fn events_name_the_slot_and_the_failed_amount() {
+    let mut w = World::new();
+    let id = w.open_slot();
+    let (miner, buyer, keeper, blocked) = (w.miner.clone(), w.buyer.clone(), w.keeper.clone(), w.blocked.clone());
+    w.buy_guarded(&buyer, id, 500_000).unwrap();
+    w.exec(&buyer, ExecuteMsg::SetDelivery { slot_id: id, recipient: Some(blocked.to_string()), auto: None }, 0).unwrap();
+    w.next_epoch();
+    let owed = w.position(&buyer, id).claimable.to_string();
+    let res = w.run(&keeper, ExecuteMsg::Distribute { slot_id: id, start_after: None, limit: None }, 0).unwrap();
+    let failed = res.events.iter().find(|e| e.attributes.iter().any(|a| a.value == "delivery_failed")).unwrap();
+    assert!(failed.attributes.iter().any(|a| a.key == "amount" && a.value == owed));
+    let named = |res: &cw_multi_test::AppResponse| res.events.iter().flat_map(|e| e.attributes.iter()).any(|a| a.key == "slot_id" && a.value == id.to_string());
+    for (who, msg) in [
+        (&miner, ExecuteMsg::SetRate { slot_id: id, rate_ppm: 7 }),
+        (&miner, ExecuteMsg::SetForSale { slot_id: id, for_sale: false }),
+        (&miner, ExecuteMsg::WithdrawUnsold { slot_id: id, amount: None }),
+        (&buyer, ExecuteMsg::SetDelivery { slot_id: id, recipient: Some(buyer.to_string()), auto: Some(true) }),
+        (&buyer, ExecuteMsg::Claim { slot_id: id, amount: None }),
+    ] {
+        assert!(named(&w.run(who, msg, 0).unwrap()));
+    }
 }
