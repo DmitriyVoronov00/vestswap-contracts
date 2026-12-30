@@ -22,6 +22,6 @@ Out of scope: the Gonka chain itself and its vesting module, wallets, and any we
 script that only builds messages for these contracts.
 
 The guarantees the contract is meant to give, and its known limitations, are listed in
-the "Protection" section of `README.md`; the attack routes already tried, with their tests,
+the "Protection" and "Known limits" sections of `README.md`; the attack routes already tried, with their tests,
 are in `THREAT_MODEL.md`. A report that breaks one of those guarantees is
 exactly what we are looking for.

@@ -44,7 +44,7 @@ own fee) and the **network** (epoch changes, penalties).
    longer move after the slot is opened.
    `a_reward_landing_between_the_quote_and_the_purchase_changes_nothing`.
 3. **A purchase with an exact `min_nominal` can be made to fail with dust (low).** One ngonka
-   sent to a vault with buyers lowers the nominal by a fraction; the purchase is rejected, the
+   sent to the vault of an open slot lowers the nominal by a fraction; the purchase is rejected, the
    buyer loses nothing and a fresh quote settles. Each failure costs the sender a transaction.
    An interface may pass a slightly lower `min_nominal`: with `min_rate_ppm` set, fewer coins
    also cost proportionally less. `dust_sent_to_the_vault_can_only_make_an_exact_purchase_fail`.
@@ -71,6 +71,32 @@ own fee) and the **network** (epoch changes, penalties).
 9. **A network penalty can make buyers wait longer than stated (informational).** A
    penalty is absorbed by the miner's later vesting first, which keeps buyers whole; the
    coins that replace the lost ones may unlock after the stated term.
+
+### From a third-party review
+
+An AI-assisted review of v2 with notes on v3 and v4
+(https://github.com/rdp4by/vest-market/blob/main/audit/AUDIT.pdf) found no way to take
+someone else's coins or to be paid twice. The points below hold in v4. They can only be
+changed in a new market; the README explains how to avoid each one. The simulated chain does
+not cover 11, 12 and 14.
+
+10. **A late reward cheapens the rest of an open slot (low, VS-07).** The miner's own later
+    reward speeds up the volume on sale, but the price keeps the full term.
+11. **A frozen account handed over to a vault delays payouts (low, VS-22).** `sync` counts the
+    whole balance; only its thawed part can be sent.
+12. **The uploader of the vault code can stop new slots (low, VS-11).** Existing slots are
+    not affected.
+13. **Unknown message fields are ignored (low, VS-18).** A typo in a buyer limit removes the
+    limit without an error.
+14. **A slot opened in the last 120 blocks of an epoch can state one epoch too few
+    (informational, VS-23).**
+15. **One delivery address covers the whole share in a slot (low, VS-12).** A purchase "for a
+    friend" also redirects what the buyer already holds. The site shows the saved address and
+    signs exactly the one it shows.
+16. **Coins attached to anything but `Buy` stay in the market (low, VS-17).**
+17. **A `Claim` with nothing to pay cancels the messages signed with it (low, VS-19).**
+18. **`distribute` reports failed deliveries as delivered (informational, VS-26).** The
+    site's bot subtracts them (`src/lib/keeper-report.ts`).
 
 ## Randomized runs and replay files
 

@@ -7,6 +7,29 @@ An open CosmWasm contract for the Gonka network: miners sell the vesting of thei
 
 The market has no owner and no admin: its parameters are set at creation and never change.
 
+## Deployed markets
+
+These are the only markets published by the authors. All of them have no admin and use the
+same vault code.
+
+| Release | Market address | Market code | Market checksum (sha256) |
+| --- | --- | --- | --- |
+| `v4.0.0` (current) | `gonka1ntmyzs6ehtz0fytcx5lc2qxgkcn3yvdec5cs6maza2j2dzzsn86sw6r8zv` | 131 | `15ca23cd9f59090278d073de7f3ddc7a28c242834e730d74e18c184c50da2ada` |
+| `v3.0.0` | `gonka1ny6fqcraaaxfvr9stef4z4wyl6el96dew4n6g29n3fpzzkzr0gaskm97na` | 130 | `29492f3d614011895e1fac7a4a7f8a21a0de1823156a541cf079442b87cb70fd` |
+| v2 (commit `3e902a6`) | `gonka19s9v30868s5hxjcuquwzmvjaftvcl43m4fx8v3hjgm3u6v4wg8hsuhrwnj` | 129 | `af10eb72ed787cc67870728ec13b4371a97364cae4ac9ecd4c05fbe590347865` |
+
+Vault code 128, checksum `ed2628fac9d6ba77781a2afb9b81c38111bea1dee31b02ea021240bbf092ef7c`.
+
+To check a market, compare **all** of these, not only its answers: a market states its own
+`buy_guards` and `fixed_term`, so the markers mean something only together with the checksum.
+
+```sh
+inferenced query wasm contract <market address>     # code_id, and an empty admin
+inferenced query wasm code-info <code_id>           # the checksum of the market code
+inferenced query wasm contract-state smart <market address> '{"config":{}}'
+inferenced query wasm code-info <vault_code_id>     # the vault code named in Config
+```
+
 ## Deployment compatibility
 
 This source removes distribution rewards. Previously deployed immutable markets are
@@ -15,8 +38,11 @@ checksum, then connect the site to the new address. Existing slots and positions
 on their original market and must still be claimed there. This source also adds two-tier purchase fees. The site detects the new capability
 from `Config.interface_fee_max_bps`; it keeps legacy markets on their original single fee.
 This source also adds the buyer limits `min_rate_ppm` and `min_nominal` to `Buy`. Markets
-that accept them answer `Config.buy_guards = true`; earlier markets reject the unknown
-fields, so clients must send them only where the marker is present. This source also fixes
+that accept them answer `Config.buy_guards = true`; earlier markets silently ignore the
+fields, so there they give no protection and clients must not rely on them. **No market
+rejects a field it does not know:** a misspelled `min_rate_ppm` or `min_nominal` passes
+without an error and leaves the purchase unprotected, so build messages from
+`market/src/msg.rs` and test them. This source also fixes
 what a slot sells and for how long when it is opened (`Config.fixed_term = true`): vesting
 that reaches an open slot later is the miner's and is never sold. On earlier markets a
 second reward could join an unsold open slot and leave it priced for a shorter wait than
@@ -86,10 +112,13 @@ What the contract guarantees and how it is tested (`market/tests/market.rs`, "se
 - **The stated term is never shorter than the real wait.** Everything locked when the slot
   is opened unlocks within `vesting_epochs`, and unlocks pay the volume on sale first, so
   the coins a buyer pays for unlock within `remaining_epochs` — earlier when the slot was
-  opened late or holds later vesting of the miner. Only a network penalty can break this
-  (the miner's part absorbs it first).
+  opened late or holds later vesting of the miner. Two things can break this: a network
+  penalty (the miner's part absorbs it first), and a slot opened in the last 120 blocks of
+  an epoch (about 11 minutes) in which its reward also arrived. The network pays the
+  epoch's part before the epoch number changes, so that term is one epoch short — about
+  0.06% of the price at a 10% discount.
 - **Late arrivals do not delay buyers.** Unlocks are attributed to the sold base of the slot
-  first; payouts can only speed up.
+  first. The one exception is a frozen account handed over to the vault, see Known limits.
 - **Sending coins to a vault takes nothing from buyers.** The term, the rate and the total
   owed to existing buyers do not change. In an open slot the coins are
   booked as an early unlock of the sold base: buyers are paid their part sooner, the miner
@@ -101,13 +130,13 @@ What the contract guarantees and how it is tested (`market/tests/market.rs`, "se
   share must stand for). `Quote` returns `total`, `rate_ppm` and `nominal` to pass in them.
   The last two are optional in the message, and an interface that omits them leaves its
   users exposed: `max_price` alone does not pin a trade. The miner can send coins to the
-  vault of a slot with buyers (shrinking what a share stands for), withdraw them back and
+  vault of an open slot, with or without buyers (shrinking what a share stands for), withdraw them back and
   lower the rate in the same block, so that the total stays under `max_price` while the
   buyer receives fewer locked coins with little or no discount. With the limits the purchase
   is rejected instead (`RateBelowMin`, `NominalBelowMin`). `Config.buy_guards = true` marks
   markets that accept them. Exact limits also reject a purchase that lands just after an
   epoch change or a network penalty; the buyer quotes again.
-- **Distribution cannot be blocked.** Each delivery in `Distribute` is isolated: if a
+- **One recipient cannot block distribution.** Each delivery in `Distribute` is isolated: if a
   transfer to one recipient is impossible, the coins stay theirs and everyone else is paid.
   The minimum purchase is 0.1% of the slot (or the whole remainder), so a slot cannot be
   flooded with thousands of dust positions.
@@ -148,8 +177,8 @@ Known limitations:
 
 - The contract cannot tell a network reward from someone else's vesting transfer. So the
   miner or their script must open a slot only after the real reward has arrived. If the
-  miner opens a slot on foreign "dust" and someone buys a share, the late real reward stays
-  with the miner, but it can no longer be sold through that slot. An outsider cannot open a slot.
+  miner opens a slot on foreign "dust", the late real reward stays with the miner but can no
+  longer be sold through that slot, whether or not anyone has bought a share. An outsider cannot open a slot.
 - Nobody, the miner included, can move locked vesting ahead of schedule: that is a network
   rule, not a contract one. A miner who decides not to sell receives the reward epoch by epoch.
 - The ban on buying from oneself does not stop a miner from buying with a second wallet;
@@ -189,6 +218,16 @@ None of these lets anyone take or lock funds; they are stated so nobody has to d
   volume on sale, coin for coin, and paid to the share owners — to the miner for the unsold
   part. The sender loses the coins; the same amount of real vesting becomes the miner's
   `extra`. The price of every remaining coin does not change.
+- **A late reward makes the rest of an open slot cheaper than it should be.** Unlocks of the
+  late reward are attributed to the volume on sale first, so that volume unlocks sooner than
+  `remaining_epochs` says while the discount is still charged for the whole term. The miner
+  loses, not the buyer: up to about 5% of the price at a 10% discount if a second reward of
+  the same size arrives. Keep to one vault per epoch and lower the rate if it happens.
+- **A frozen account handed over to a vault stops payouts until it thaws.** The network lets
+  the owner of certain vesting accounts transfer them to another address. The market reads
+  the whole balance of the vault while only the thawed part can be sent, so `Claim`,
+  `WithdrawUnsold` and deliveries of that slot fail until enough has thawed. Nothing is lost
+  and the shares do not change; retry `Claim` after each unlock. Do not top up such a vault.
 - **The term is longer than the real wait when the slot is opened late**, or when the vault
   holds later vesting of the miner. That is in the buyer's favor and the miner's choice.
 - **The config is immutable and tied to the network's vesting period.** `vesting_epochs`
@@ -199,14 +238,52 @@ None of these lets anyone take or lock funds; they are stated so nobody has to d
   `vesting_epochs`. Check `Config` and the market address before trading; an interface
   should pin the official address and show the config. `fee_address` must be able to
   receive coins, otherwise every `Buy` reverts.
-- **Gas.** `CreateSlots` with 40 epochs creates 40 vaults, and `Distribute` with
-  `limit: 100` sends up to 200 transfers. Measure both against the block gas limit on a
-  testnet; `limit` and the number of epochs per call can be lowered by the caller.
+- **Whoever uploaded the vault code can stop new slots.** The uploader of a stored code may
+  restrict who instantiates it, and `CreateSlots` would then fail. Slots that already exist
+  are not affected. It matters only to a miner who has assigned the reward recipient but has
+  not created the slot yet, hence the single transaction in "For miners" below.
+- **Gas.** `Distribute` sends one transfer per buyer, up to 100 per call. The network allows
+  10 million gas per transaction, and about 97 deliveries fit — fewer when recipients are
+  new to the chain or transfers fail. Use `limit: 80` at most, 40 to keep a margin, and do
+  not trust an estimate taken before the epoch's unlock: the real cost is higher.
+  `CreateSlots` with 40 epochs creates 40 vaults; lower the number of epochs if it does not fit.
+- **Several messages in one transaction fail together.** `Claim` returns an error when there
+  is nothing to pay, for example because someone called `Distribute` first, and that cancels
+  the other messages signed with it. Split large batches.
+- **Coins attached to anything but `Buy`, or sent to the market address, are stuck.** The
+  market does not reject them and has no way to return them.
+- **`delivered` in the `distribute` event includes failed deliveries.** Subtract those
+  reported by `delivery_failed`, or compare balances.
+
+## For miners
+
+- **Create the slot and assign its vault as the reward recipient in one transaction.** If the
+  recipient is assigned but the slot is never created, that epoch's reward is lost for good.
+  Check with the `Routed` query before the epoch starts.
+- **One vault, one reward.** Never route another epoch into a vault that is already used.
+- **Open the slot on the day the reward arrives,** once the vault holds the whole amount. The
+  term is counted from the opening: at a 10% discount, ten epochs late costs about 0.6% of
+  the price, thirty about 1.8%. If you are late, lower the rate first.
+- **Check the rate before opening.** It applies from the first second, and a sold share
+  cannot be taken back.
+
+## For buyers
+
+- **There is one delivery address per slot, not per purchase.** Naming another address in a
+  second purchase redirects the whole share, with everything already accrued. A purchase
+  that names no address keeps the saved one.
+- **Use only a wallet you control.** The market cannot tell an address with no owner, someone
+  else's vault or an exchange deposit that needs a memo. Coins sent there are not returned.
+- **A share cannot be transferred.** Whoever "sells" one by changing the delivery address can
+  change it back at any moment.
+- **Claim the remainder yourself at the end.** `Distribute` skips amounts below `min_payout`,
+  and nobody is obliged to call it.
 
 ## Incident playbook
 
 The contracts have no owner, no pause and no upgrade path. This is deliberate: nobody,
-including the authors, can freeze or move anyone's funds. It also means that a problem is
+including the authors, can move anyone's funds or freeze an existing slot (creating new slots
+can be stopped, see Known limits). It also means that a problem is
 handled by the users themselves, with the messages below, and none of them needs
 permission from anyone.
 
@@ -216,9 +293,11 @@ If a bug is suspected in the contract, in the chain's vesting module or in an in
    `SetForSale { slot_id, for_sale: false }` on their open slots; a slot that was never
    opened is simply left unopened.
 2. **Miners take what is theirs.** `WithdrawUnsold { slot_id }` sends the miner's unlocked
-   part of each slot to their wallet, with no fee. For epochs that have not ended yet, the
-   miner can point the reward back to their own address with the network's
-   `MsgSetClaimRecipients`.
+   part of each slot to their wallet, with no fee. For epochs that have **not started** yet,
+   the miner can point the reward back to their own address with the network's
+   `MsgSetClaimRecipients`. Leave the current epoch out: the network rejects the whole
+   message if it names an epoch that has already started. That reward still arrives in the
+   vault; do not open the slot and withdraw the unlocks.
 3. **Buyers take what is theirs.** `Claim { slot_id }` sends everything accrued on a
    position to its owner. It does not depend on the keeper, on the site or on the slot
    being for sale. Vesting that is still locked stays in the slot's vault and can be
@@ -230,9 +309,9 @@ If a bug is suspected in the contract, in the chain's vesting module or in an in
    working: existing positions and unsold parts stay claimable there for as long as the
    chain runs.
 
-Before trusting any market address, compare the code on chain with this repository:
-`inferenced query wasm code-info <code_id>` must show the checksum published in
-`artifacts/checksums.txt` for the audited commit.
+Before trusting any market address, compare it with the table in "Deployed markets": the
+market code, the vault code and the absence of an admin. The checksums are also attached to
+every GitHub release, and those of v2 are in `artifacts-v2/checksums.txt`.
 
 ## Mainnet launch
 
@@ -294,7 +373,9 @@ purchase and a distribution.
 
 ### 4. Before the public launch
 
-- An independent audit of the contract.
+- An independent audit of the contract. An AI-assisted third-party review of v2, with notes
+  on v3 and v4, is public: https://github.com/rdp4by/vest-market/blob/main/audit/AUDIT.pdf.
+  It is not a human audit.
 - A trial run on a testnet, then a trial trade for a small amount on mainnet. It must
   confirm what no unit test can:
   - `MsgSetClaimRecipients` accepts a vault (a 32-byte contract address) as the recipient
@@ -303,7 +384,7 @@ purchase and a distribution.
     locked amount;
   - `Activate`, `Buy` (price to the miner, protocol fee to `fee_address`, optional interface fee to its recipient, excess returned),
     `Distribute`, `Claim` and `WithdrawUnsold` each move exactly the quoted amounts;
-  - `CreateSlots` with 40 epochs and `Distribute` with `limit: 100` fit in a block.
+  - `CreateSlots` with 40 epochs and `Distribute` with `limit: 80` fit in a transaction.
 
 ## Contributing
 
