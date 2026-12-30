@@ -10,11 +10,12 @@ The market has no owner and no admin: its parameters are set at creation and nev
 ## Deployed markets
 
 These are the only markets published by the authors. All of them have no admin and use the same
-vault code. This source is `v4.1.0`; it is not deployed until its address is listed here.
+vault code. This source is `v4.1.0`, deployed as the current market below.
 
 | Release | Market address | Market code | Market checksum (sha256) |
 | --- | --- | --- | --- |
-| `v4.0.0` (current) | `gonka1ntmyzs6ehtz0fytcx5lc2qxgkcn3yvdec5cs6maza2j2dzzsn86sw6r8zv` | 131 | `15ca23cd9f59090278d073de7f3ddc7a28c242834e730d74e18c184c50da2ada` |
+| `v4.1.0` (current) | `gonka1ur79p50u4tkx90lnrzsgx9z8c2jja3wslq2s3zxvlevvclgs4yxqnsztq4` | 132 | `1a2f43bd87880b6710df24def20e96a951bae54097079611f6a2a42f24cad4e0` |
+| `v4.0.0` | `gonka1ntmyzs6ehtz0fytcx5lc2qxgkcn3yvdec5cs6maza2j2dzzsn86sw6r8zv` | 131 | `15ca23cd9f59090278d073de7f3ddc7a28c242834e730d74e18c184c50da2ada` |
 | `v3.0.0` | `gonka1ny6fqcraaaxfvr9stef4z4wyl6el96dew4n6g29n3fpzzkzr0gaskm97na` | 130 | `29492f3d614011895e1fac7a4a7f8a21a0de1823156a541cf079442b87cb70fd` |
 | v2 (commit `3e902a6`) | `gonka19s9v30868s5hxjcuquwzmvjaftvcl43m4fx8v3hjgm3u6v4wg8hsuhrwnj` | 129 | `af10eb72ed787cc67870728ec13b4371a97364cae4ac9ecd4c05fbe590347865` |
 
